@@ -1,16 +1,11 @@
 from pathlib import Path
 
-from ml.los.predictor import DEFAULT_MODEL, LOSPredictor
+from ml.los import LOSModelError
+from ml.los.predictor import FallbackLOSPredictor, get_los_predictor
 from rl.environment.hospital_env import CareGridHospitalEnv
 from rl.marl.multi_agent_env import CareGridMAEnv
 from rl.marl.resource_agent import ResourceManagerAgent
 from rl.marl.surge_agent import SurgeAgent
-
-
-class PopulationLosEstimate:
-    """Use the serving baseline when the optional fitted LOS artifact is absent."""
-    def predict(self, patient):
-        return 3.0
 
 
 def run_adaptive(state, patients, hours, collector, *, models=None, seed=0, predictor=None):
@@ -19,7 +14,10 @@ def run_adaptive(state, patients, hours, collector, *, models=None, seed=0, pred
     surge = SurgeAgent.load(models / "surge_agent.npz")
     resource = ResourceManagerAgent.load(models / "resource_agent.npz")
     if predictor is None:
-        predictor = LOSPredictor.load() if DEFAULT_MODEL.is_file() else PopulationLosEstimate()
+        try:
+            predictor = get_los_predictor()
+        except LOSModelError:
+            predictor = FallbackLOSPredictor()
     base = CareGridHospitalEnv(max_episode_days=hours / 24, observation_version=2, los_predictor=predictor)
     env = CareGridMAEnv(base_env=base)
     obs, _ = env.reset(seed=seed, options={"initial_state": state, "patients": patients, "on_tick": collector.on_tick})

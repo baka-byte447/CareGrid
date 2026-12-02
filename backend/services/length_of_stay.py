@@ -1,6 +1,10 @@
+import logging
 from math import isfinite
 
 from backend.models.encounter import Encounter
+from ml.los import LOSModelError
+
+logger = logging.getLogger(__name__)
 
 
 def admission_los_estimates(rows: list[tuple[Encounter, str]]) -> dict[int, float]:
@@ -23,7 +27,10 @@ def admission_los_estimates(rows: list[tuple[Encounter, str]]) -> dict[int, floa
             from ml.los.predictor import get_los_predictor
 
             predictions = get_los_predictor().predict_many(missing.values())
+        except LOSModelError:
+            return estimates
         except Exception:
+            logger.warning("Admission LOS estimates unavailable: prediction failed")
             return estimates
         estimates.update(
             (encounter_id, days)

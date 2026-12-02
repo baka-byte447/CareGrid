@@ -321,6 +321,7 @@ def test_approve_dqn_safe_recommendation_revalidates_safety(client, db_session, 
     ).one()
     recommendation = db_session.get(AllocationRecommendation, result["recommendation_id"])
     assert result["los_estimate_days"] == recommendation.los_estimate_days == 1.3
+    assert result["los_model_status"] == "trained"
     assert encounter.los_estimate_days is None
     original_metadata = {
         "algorithm": recommendation.algorithm,
@@ -671,6 +672,7 @@ def test_safety_intervention_is_persisted(client, db_session, monkeypatch):
         safety=SimpleNamespace(to_dict=lambda: safety),
         q_values=[0.1, 0.2, 0.3, 0.9],
         los_estimate_days=4.0,
+        los_model_status="trained",
         proposed_action=3,
         final_action=1,
         proposed_bed_type="WAIT",

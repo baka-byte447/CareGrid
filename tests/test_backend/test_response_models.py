@@ -9,6 +9,25 @@ def test_root_response_shape(unauthenticated_client):
     assert response.json() == {"message": "CareGrid API is running"}
 
 
+def test_los_health_reports_trained_model(unauthenticated_client):
+    response = unauthenticated_client.get("/health/los")
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "trained", "model_name": "los_rf_v1", "reason": None,
+    }
+
+
+def test_los_health_reports_fallback(unauthenticated_client, monkeypatch, tmp_path):
+    from ml.los import predictor
+
+    monkeypatch.setattr(predictor, "DEFAULT_MODEL", tmp_path / "missing.joblib")
+    response = unauthenticated_client.get("/health/los")
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "fallback", "model_name": None, "reason": "artifact_missing",
+    }
+
+
 def test_patient_bed_staff_and_equipment_list_envelopes(admin_client):
     expected = {
         "/patients": ("patients", {

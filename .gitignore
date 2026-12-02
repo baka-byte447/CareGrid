@@ -14,3 +14,4 @@ logs/
 .vscode/
 *.pyc
 *.joblib
+!/ml/los/models/los_rf_v1.joblib

@@ -6,6 +6,7 @@ Framework-free: relies solely on NumPy and standard library.
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from math import isfinite
@@ -14,6 +15,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from ml.los import DEFAULT_LOS_DAYS, LOSModelError
 from rl.environment.observation import build_observation
 from rl.serving.numpy_policy import NumpyQPolicy
 from safety.layer import SafetyConfig, SafetyLayer
@@ -26,7 +28,7 @@ from simulator.patients.patient import Patient
 
 BED_ACTIONS = ("ICU", "STEP_DOWN", "WARD")
 WAIT_ACTION = 3
-DEFAULT_LOS_DAYS = 3.0
+logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL_PATH = (
     Path(__file__).resolve().parents[2] / "models" / "serving" / "dqn_x6_obs_v2.npz"
@@ -58,6 +60,7 @@ class ServingResult:
     los_estimate_days: float | None = None
     status: str = "RECOMMENDED"
     reasons: List[str] = field(default_factory=list)
+    los_model_status: str | None = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -93,9 +96,15 @@ class AllocationService:
 
             predictor = self.los_predictor if self.los_predictor is not None else get_los_predictor()
             estimate = float(predictor.predict(patient))
-            return round(estimate, 2) if isfinite(estimate) and estimate > 0 else None
-        except Exception:
+            if isfinite(estimate) and estimate > 0:
+                return round(estimate, 2)
+            logger.warning("Allocation LOS estimate unavailable: model returned an invalid estimate")
+        except LOSModelError:
+            # The shared loader logs initialization failures once per process.
             return None
+        except Exception:
+            logger.warning("Allocation LOS estimate unavailable: prediction failed")
+        return None
 
     def recommend(
         self,
@@ -130,6 +139,7 @@ class AllocationService:
                 ),
                 q_values=None,
                 los_estimate_days=los_days,
+                los_model_status="trained" if los_days is not None else "unavailable",
                 status=status,
                 reasons=reasons,
             )
@@ -204,6 +214,7 @@ class AllocationService:
             safety=safety_block,
             q_values=[round(float(v), 4) for v in q_vals],
             los_estimate_days=los_days,
+            los_model_status="trained" if los_days is not None else "fallback",
             status=status,
             reasons=reasons,
         )

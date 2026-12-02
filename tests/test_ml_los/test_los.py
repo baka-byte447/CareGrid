@@ -1,8 +1,13 @@
+import json
 from datetime import datetime
+from pathlib import Path
 
+import joblib
 import numpy as np
 import pytest
+import sklearn
 
+from ml.los import LOSModelError, predictor as serving
 from ml.los.data import (GENERATOR_PATH, TRAIN_SEED, _load_generator,
                          generate_frame, load_simulation_patients)
 from ml.los.evaluate import evaluate
@@ -112,15 +117,55 @@ def test_predict_many_matches_single_and_handles_empty(quick_model):
 
 # ---------- committed artifact ----------
 
-@pytest.mark.skipif(not DEFAULT_MODEL.exists(), reason="LOS artifact not trained yet")
-def test_committed_artifact_loads_and_reports_metadata():
-    p = LOSPredictor.load()
+def test_bundled_artifact_loads_from_another_working_directory(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    assert DEFAULT_MODEL.is_file()
+    p = serving.get_los_predictor()
+    assert serving.get_los_predictor() is p
+    assert serving.get_los_model_status() == serving.LOSModelStatus("trained", "los_rf_v1")
     assert p.model_name == "los_rf_v1"
     assert p.metadata["features"] == FEATURES
-    assert "sklearn_version" in p.metadata
+    assert p.metadata["sklearn_version"] == sklearn.__version__
     assert 1.0 <= p.predict(patient(acuity=4, vent=True)) <= 10.0
+
+
+def test_backend_requirements_pin_bundled_model_sklearn_version():
+    root = Path(__file__).resolve().parents[2]
+    metadata = json.loads(DEFAULT_MODEL.with_suffix(".metadata.json").read_text(encoding="utf-8"))
+    requirements = (root / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    assert f"scikit-learn=={metadata['sklearn_version']}" in requirements
 
 
 def test_missing_artifact_gives_actionable_error(tmp_path):
     with pytest.raises(FileNotFoundError, match="ml.los.train"):
         LOSPredictor.load(tmp_path / "nope.joblib")
+
+
+@pytest.mark.parametrize("invalid", ["missing", "corrupt", "unfitted", "version"])
+def test_serving_caches_and_reports_artifact_failures(invalid, monkeypatch, tmp_path, caplog):
+    # In-process Alembic tests reconfigure logging and disable existing loggers.
+    monkeypatch.setattr(serving.logger, "disabled", False)
+    path = tmp_path / "los.joblib"
+    monkeypatch.setattr(serving, "DEFAULT_MODEL", path)
+    if invalid == "corrupt":
+        path.write_bytes(b"not a model")
+    elif invalid in {"unfitted", "version"}:
+        joblib.dump(build_pipeline(), path)
+        if invalid == "version":
+            path.with_suffix(".metadata.json").write_text(
+                json.dumps({"sklearn_version": "0.0"}), encoding="utf-8"
+            )
+
+    reason = "artifact_missing" if invalid == "missing" else "artifact_invalid_or_incompatible"
+    assert serving.get_los_model_status() == serving.LOSModelStatus("fallback", reason=reason)
+    with pytest.raises(LOSModelError, match=reason):
+        serving.get_los_predictor()
+    assert caplog.text.count("LOS fallback active") == 1
+    if invalid == "version":
+        assert "metadata requires scikit-learn 0.0" in caplog.text
+
+
+def test_explicit_simulation_fallback_uses_fixed_baseline():
+    fallback = serving.FallbackLOSPredictor()
+    assert fallback.predict(patient(acuity=1)) == 3.0
+    assert fallback.predict_many([patient(acuity=1), patient(acuity=5)]) == [3.0, 3.0]

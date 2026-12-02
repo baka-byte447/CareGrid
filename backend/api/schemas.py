@@ -265,6 +265,7 @@ class DQNAllocationRecommendResponse(AllocationRecommendResponse):
     safety: SafetyBlockResponse
     q_values: list[float] | None = None
     los_estimate_days: float | None = None
+    los_model_status: str | None = None
     proposed_action: int | None = None
     final_action: int | None = None
     proposed_bed_type: str | None = None
@@ -323,6 +324,7 @@ class SimulatedOperations(BaseModel):
 
 class SurgeSimulationResponse(BaseModel):
     operations: SimulatedOperations | None = None
+    los_model_status: str | None = None
     status: str
     arrival_rate_multiplier: float
     duration_hours: int

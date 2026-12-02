@@ -62,8 +62,20 @@ def test_adaptive_surge_route(admin_client):
                                                            "duration_hours": 12})
     assert response.status_code == 200, response.text
     operations = response.json()["operations"]
+    assert response.json()["los_model_status"] == "trained"
     assert 0 <= operations["fatigue"] <= 1
     assert 0 <= operations["overtime_minutes"] <= 300
+
+
+def test_adaptive_surge_reports_los_fallback(admin_client, monkeypatch, tmp_path):
+    from ml.los import predictor
+
+    monkeypatch.setattr(predictor, "DEFAULT_MODEL", tmp_path / "missing.joblib")
+    response = admin_client.post("/surge/simulate", json={
+        "adaptive": True, "arrival_rate_multiplier": 3, "duration_hours": 1,
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["los_model_status"] == "fallback"
 
 
 def test_drawer_explanation_matches_saved_decision(client, db_session):

@@ -1,7 +1,7 @@
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
-from fastapi import Body, Depends, FastAPI, HTTPException
+from fastapi import Body, Depends, FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import and_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -66,6 +66,7 @@ from backend.services.patient_lifecycle import (
     release_equipment as lifecycle_release_equipment,
     transfer_encounter,
 )
+from ml.los.predictor import LOSModelStatus, get_los_model_status
 from rl.serving.service import AllocationService, BED_ACTIONS, DEFAULT_LOS_DAYS
 from simulator.patients.patient import Patient as SimulatorPatient
 
@@ -119,6 +120,15 @@ from backend.api.fhir import router as fhir_router
 app.include_router(auth_router)
 app.include_router(telemetry_router)
 app.include_router(fhir_router, prefix="/fhir")
+
+
+@app.get("/health/los", responses={503: {"model": LOSModelStatus}})
+def los_health(response: Response) -> LOSModelStatus:
+    status = get_los_model_status()
+    if status.status == "fallback":
+        response.status_code = 503
+    return status
+
 
 def _persist_recommendation(
     db: Session,
@@ -859,6 +869,7 @@ def recommend_allocation(
             "safety": res.safety.to_dict(),
             "q_values": res.q_values,
             "los_estimate_days": res.los_estimate_days,
+            "los_model_status": res.los_model_status,
             "proposed_action": res.proposed_action,
             "final_action": res.final_action,
             "proposed_bed_type": res.proposed_bed_type,
@@ -1404,7 +1415,10 @@ def simulate_surge(
             db.commit()
         return {
             "status": "COMPLETED",
-            **({"operations": operations} if operations is not None else {}),
+            **({
+                "operations": operations,
+                "los_model_status": get_los_model_status().status,
+            } if operations is not None else {}),
             "arrival_rate_multiplier": multiplier,
             "duration_hours": request.duration_hours,
             "patients_arrived": patients_arrived,

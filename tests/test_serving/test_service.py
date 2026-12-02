@@ -4,7 +4,6 @@ Tests for rl.serving.service.AllocationService.
 from __future__ import annotations
 
 from datetime import datetime
-from pathlib import Path
 import pytest
 
 from rl.serving.service import AllocationService, DEFAULT_MODEL_PATH
@@ -54,6 +53,8 @@ def test_allocation_service_recommendation():
     assert result.final_bed_type == "ICU"
     assert result.safety is not None
     assert len(result.q_values) == 4
+    assert result.los_model_status == "trained"
+    assert result.los_estimate_days is not None
 
 
 def test_allocation_service_fallback(monkeypatch):
@@ -84,4 +85,17 @@ def test_allocation_service_fallback(monkeypatch):
     assert result.algorithm == "rule_based_fallback"
     assert result.status == "RECOMMENDED"
     assert result.recommended_bed_id == "B_W_1"
+    assert result.los_estimate_days is None
+    assert result.los_model_status == "unavailable"
+
+
+def test_allocation_keeps_dqn_available_when_los_artifact_is_missing(monkeypatch, tmp_path):
+    from ml.los import predictor
+
+    monkeypatch.setattr(predictor, "DEFAULT_MODEL", tmp_path / "missing.joblib")
+    state = make_test_state()
+    patient = Patient("P1", "36-50", 1, "General", 8.0, False, False, state.current_time)
+    result = AllocationService().recommend(patient, state)
+    assert result.algorithm == "dqn_safe"
+    assert result.los_model_status == "fallback"
     assert result.los_estimate_days is None

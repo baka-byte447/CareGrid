@@ -18,24 +18,24 @@ Dict keys: `age_group, specialty, acuity, isolation_required, ventilator_require
 (`isolation_required` / `ventilator_required` may be `True/False` or `"YES"/"NO"`).
 Output is clipped to 1.0 – 10.0 days.
 
-## Get the model file (once per machine)
+## Deployment and local training
 
-The trained model (`*.joblib`) is **git-ignored**, so after cloning run:
+A Git checkout includes `models/los_rf_v1.joblib` and its metadata. For backend
+deployments, install the root `requirements.txt` and include the entire
+`ml/los/models/` directory in the image. Use the pinned scikit-learn version
+when loading the bundled artifact. Load joblib artifacts only from trusted sources.
 
-```bash
-pip install -r ml/requirements.txt
-python -m ml.los.train                  # ~1 min, writes ml/los/models/los_rf_v1.*
-python -m pytest tests/test_ml_los -q
-```
+`GET /health/los` returns HTTP 200 with `status: trained` and the model name,
+or HTTP 503 with `status: fallback` and a reason. Each worker initializes LOS
+on first use and caches the result. Restart workers after restoring a failed artifact.
+Adaptive surge responses include `los_model_status` and use a 3-day LOS feature
+in fallback mode. DQN allocation also reports `los_model_status` and returns a
+null LOS estimate when it uses the 3-day feature internally.
 
-Training on your own machine means the file always matches your scikit-learn
-version (a pickled model from another version triggers scikit-learn's
-`InconsistentVersionWarning` -- just retrain).
-
-`models/los_rf_v1.metadata.json` is tracked and records the reference results
-(metrics, seeds, hyperparameters). Running the trainer rewrites it with your
-local timestamp and versions, so **don't commit it** unless you are deliberately
-publishing new reference results.
+For local training, install `ml/requirements.txt` and run
+`python -m ml.los.train --version local`. This writes a separate checkpoint and
+metadata. Pass its path to `LOSPredictor.load(path)` to evaluate it. Use the
+default `v1` version only when intentionally replacing the bundled files.
 
 ## Important rule: truth vs. estimate
 

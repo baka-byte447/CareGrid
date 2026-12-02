@@ -30,9 +30,11 @@ rl/marl/evaluate_marl.py
 !rl/serving/*.py
 rl/serving/export_policy.py
 !ml/__init__.py
-!ml/los/__init__.py
-!ml/los/features.py
-!ml/los/predictor.py
+!ml/los/*.py
+ml/los/train.py
+ml/los/evaluate.py
+ml/los/data.py
+ml/los/model.py
 !ml/los/models/los_rf_v1.joblib
 !ml/los/models/los_rf_v1.metadata.json
 !models/serving/*.npz

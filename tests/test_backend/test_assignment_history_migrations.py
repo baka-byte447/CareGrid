@@ -24,11 +24,12 @@ def enable_sqlite_foreign_keys():
 
 
 @pytest.fixture
-def migrated_db(tmp_path):
+def migrated_db(tmp_path, monkeypatch):
     db_path = tmp_path / "assignment_history.db"
     url = f"sqlite:///{db_path.as_posix()}"
     cfg = Config("alembic.ini")
-    cfg.set_main_option("sqlalchemy.url", url)
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("DATABASE_URL", url)
     command.upgrade(cfg, "head")
     engine = create_engine(url)
     yield engine, cfg
@@ -98,11 +99,12 @@ def test_foreign_keys_and_check_constraints(migrated_db):
                 conn.execute(text(sql), params)
 
 
-def test_legacy_resources_are_preserved_without_fabricated_assignments(tmp_path):
+def test_legacy_resources_are_preserved_without_fabricated_assignments(tmp_path, monkeypatch):
     db_path = tmp_path / "existing.db"
     url = f"sqlite:///{db_path.as_posix()}"
     cfg = Config("alembic.ini")
-    cfg.set_main_option("sqlalchemy.url", url)
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("DATABASE_URL", url)
     command.upgrade(cfg, "e3d8f1c49b20")
     engine = create_engine(url)
     with engine.begin() as conn:

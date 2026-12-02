@@ -91,6 +91,44 @@ python -m pytest tests --ignore=tests/test_backend -q   # 305 tests, ~50 s
 
 Work happens on short-lived `feature/<area>-<desc>` branches merged into `main` by pull request; `main` must always run.
 
+### Database configuration
+
+CareGrid and Alembic use `DATABASE_URL` first, then the legacy `POSTGRES_USER`,
+`POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT`, and `POSTGRES_DB` settings.
+With no PostgreSQL configuration, development uses `caregrid.db` at the repository
+root. Set `SQLITE_DATABASE_URL` to use a different local SQLite file.
+
+For Supabase, set `APP_ENV=production` and store the PostgreSQL URL from the
+project's **Connect** dialog in the deployment secret `DATABASE_URL`.
+Use the database password and percent-encode reserved characters in it (for
+example, `@` becomes `%40`). Copy the exact host, port, database, and username
+shown in the dashboard. Pooler usernames typically include the project reference.
+See [Supabase connection options](https://supabase.com/docs/guides/database/connecting-to-postgres).
+
+| Connection | Typical endpoint | When to use |
+|---|---|---|
+| Direct | `db.<project-ref>.supabase.co:5432` | Long-running API and Alembic from a network with IPv6 or the Supabase IPv4 add-on |
+| Shared session pooler | Dashboard pooler host on `5432` | Long-running API and Alembic from an IPv4-only network |
+| Transaction pooler | Dashboard endpoint on `6543` | Short-lived, transaction-scoped API work |
+
+Download the CA certificate from Supabase **Database Settings**, make it
+available to the API and migration processes, and set `POSTGRES_SSLROOTCERT` to
+its absolute path. You can also supply the percent-encoded path as `sslrootcert`
+in `DATABASE_URL`. Supabase and production connections default to
+`sslmode=verify-full`, which verifies the server certificate and hostname.
+See [Supabase SSL configuration](https://supabase.com/docs/guides/platform/ssl-enforcement).
+
+For example, a shared session connection uses this URL format:
+
+```text
+postgresql://postgres.<project-ref>:<encoded-password>@<dashboard-pooler-host>:5432/postgres?sslmode=verify-full
+```
+
+CareGrid uses psycopg2 with ordinary cursors. For transaction pooling, keep
+database operations within transactions and avoid session state that must
+survive across them, such as persistent `SET` values, temporary tables, and
+prepared statements. Use a direct or session URL for `alembic upgrade head`.
+
 # Overview
 
 Hospital resources are limited and constantly changing.
@@ -214,7 +252,7 @@ This action-masking approach prevents the RL policy from intentionally or accide
 
 - **Simulator**: Discrete-time hospital simulation with synthetic patients, beds, staff, equipment
 - **RL Agent**: DQN/PPO agent (Stable-Baselines3) trained on the simulator via a Gymnasium environment
-- **Backend**: FastAPI with async SQLAlchemy + PostgreSQL
+- **Backend**: FastAPI with synchronous SQLAlchemy, PostgreSQL in production, and SQLite for local development
 - **Frontend**: React + Vite dashboard with Recharts visualizations
 
 ---

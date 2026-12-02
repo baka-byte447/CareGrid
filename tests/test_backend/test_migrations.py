@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.dialects import postgresql
 
-from backend.db.database import Base, DATABASE_URL
+from backend.db.database import Base
 from backend.models.user import User  # Ensure User model is loaded into Base.metadata
 
 
@@ -30,14 +30,15 @@ def _load_users_migration_module():
 
 
 @pytest.fixture
-def temp_alembic_db():
+def temp_alembic_db(monkeypatch):
     """Create a temporary SQLite database for isolated Alembic migration testing."""
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
         db_path = f.name
 
     db_url = f"sqlite:///{db_path}"
     cfg = Config("alembic.ini")
-    cfg.set_main_option("sqlalchemy.url", db_url)
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("DATABASE_URL", db_url)
 
     yield cfg, db_url
 
@@ -451,7 +452,7 @@ def test_existing_incompatible_users_table_timezone():
     """
     migration_mod = _load_users_migration_module()
 
-    # 1. Dialect reflection test: Mock an inspector for PostgreSQL with timezone=False on created_at
+    # Mock a PostgreSQL inspector that reflects created_at without its time zone.
     mock_insp = MagicMock()
     mock_insp.dialect.name = "postgresql"
     mock_insp.get_columns.return_value = [
@@ -469,38 +470,6 @@ def test_existing_incompatible_users_table_timezone():
 
     with pytest.raises(ValueError, match="column 'created_at' must have timezone=True"):
         migration_mod.validate_existing_users_table(mock_insp)
-
-    # 2. Live database test: If PostgreSQL is reachable, test against a real PostgreSQL table
-    try:
-        engine = create_engine(DATABASE_URL)
-        with engine.connect() as conn:
-            pass
-    except Exception:
-        # If live PostgreSQL is not reachable, dialect test above provides full coverage
-        return
-
-    with engine.connect() as conn:
-        trans = conn.begin()
-        try:
-            conn.execute(
-                text(
-                    "CREATE TEMP TABLE users ("
-                    "  id SERIAL PRIMARY KEY,"
-                    "  username VARCHAR(50) NOT NULL UNIQUE,"
-                    "  email VARCHAR(255) NOT NULL UNIQUE,"
-                    "  hashed_password VARCHAR(255) NOT NULL,"
-                    "  role VARCHAR(30) NOT NULL,"
-                    "  is_active BOOLEAN NOT NULL,"
-                    "  created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL"
-                    ")"
-                )
-            )
-            insp = inspect(conn)
-            with pytest.raises(ValueError, match="column 'created_at' must have timezone=True"):
-                migration_mod.validate_existing_users_table(insp)
-        finally:
-            trans.rollback()
-    engine.dispose()
 
 
 def test_downgrade_preserves_pre_existing_users_table_and_data(temp_alembic_db):

@@ -2,7 +2,7 @@
 
 A responsive, clinical-grade Command Center and Hospital Resource Allocation dashboard built with **React**, **Vite**, **Vanilla CSS Design System**, **Lucide Icons**, and **Recharts**.
 
-Connects directly to the CareGrid FastAPI backend at `http://localhost:8000`.
+Uses the CareGrid FastAPI backend through the Vite proxy in local development and a configurable API base URL in production.
 
 ---
 
@@ -21,12 +21,26 @@ npm run dev
 The app will run locally at:
 👉 **`http://localhost:5173`**
 
-*(Requests to `/api/*` or direct paths like `/metrics`, `/beds`, `/patients`, `/allocation`, `/staff`, `/equipment`, `/audit` are automatically proxied to `http://localhost:8000` via `vite.config.js`)*
+Leave `VITE_API_BASE_URL` unset for local development. `vite.config.ts` forwards `/api/*` to `http://localhost:8000` and strips the `/api` prefix. For example, `/api/metrics` reaches FastAPI at `/metrics`.
 
 ### 3. Production Build
+
+Set `VITE_API_BASE_URL` in the frontend build environment or in `frontend/.env.production.local` before running `npm run build`. Vite embeds the public API URL in the bundle, so changing it requires a rebuild. Use the HTTPS base URL where FastAPI is exposed. CareGrid's FastAPI routes are rooted at `/`, so a direct deployment uses the API origin as the base.
+
+```dotenv
+VITE_API_BASE_URL=https://api.caregrid.example.com
+```
+
+Set `CORS_ORIGINS` in the FastAPI process environment or the repository-root `.env` and restart the API. List the exact frontend origins, including scheme and any non-default port. Use commas between origins and omit paths and trailing slashes. The default empty list allows zero cross-origin callers. The browser client authenticates with a bearer token in the `Authorization` header.
+
+```dotenv
+CORS_ORIGINS=https://caregrid.example.com,https://caregrid-staging.example.com
+```
+
+Build the frontend and deploy `dist/` to the frontend host.
+
 ```bash
 npm run build
-npm run preview
 ```
 
 ---
@@ -36,7 +50,7 @@ npm run preview
 ```
 frontend/
 ├── index.html                  # HTML5 shell with Google Inter font
-├── vite.config.js              # Vite config with backend API reverse proxy
+├── vite.config.ts              # Vite config with local API proxy
 ├── package.json                # Dependencies: react, react-router-dom, recharts, lucide-react
 └── src/
     ├── main.jsx                # React root and BrowserRouter mounting

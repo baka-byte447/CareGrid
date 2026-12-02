@@ -28,7 +28,8 @@ export class ApiRequestError extends Error {
   }
 }
 
-const BASE_URL: string = import.meta.env.VITE_API_BASE_URL ?? '/api'
+// Callers supply FastAPI paths such as /patients. Only the base can have a deployment prefix.
+const BASE_URL = (import.meta.env.VITE_API_BASE_URL?.trim() || '/api').replace(/\/+$/, '')
 const TIMEOUT_MS = 15_000
 const TOKEN_KEY = 'caregrid_access_token'
 

@@ -129,6 +129,19 @@ database operations within transactions and avoid session state that must
 survive across them, such as persistent `SET` values, temporary tables, and
 prepared statements. Use a direct or session URL for `alembic upgrade head`.
 
+### Production API image
+
+Build with `docker build -t caregrid-api .`. The image installs
+`requirements-runtime.txt` and bundles the trained LOS model, the three serving
+policies, and the four synthetic CSVs read by the surge endpoint. The API listens
+on port 8000 by default and reads `PORT` when the hosting platform supplies it.
+
+Set `DATABASE_URL`, `POSTGRES_SSLROOTCERT`, `JWT_SECRET_KEY`, and
+`CORS_ORIGINS` in the deployment environment. Mount the database CA
+certificate at the configured path with read access for the container user.
+Run `alembic upgrade head` from the image as a separate deployment step using a
+direct or session database connection. Check `/health/los` for `status: trained`.
+
 # Overview
 
 Hospital resources are limited and constantly changing.

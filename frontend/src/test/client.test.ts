@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { apiGet, apiPost, ApiRequestError } from '@/api/client';
 
 describe('HTTP API Client', () => {
@@ -78,5 +78,31 @@ describe('HTTP API Client', () => {
     globalThis.fetch = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
 
     await expect(apiGet('/metrics')).rejects.toThrow(ApiRequestError);
+  });
+});
+
+describe('API base URL configuration', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  it.each([
+    [undefined, '/api/metrics'],
+    ['   ', '/api/metrics'],
+    ['https://api.caregrid.example.com', 'https://api.caregrid.example.com/metrics'],
+    [' https://api.caregrid.example.com/ ', 'https://api.caregrid.example.com/metrics'],
+    ['https://api.caregrid.example.com/api/', 'https://api.caregrid.example.com/api/metrics'],
+  ])('builds requests using VITE_API_BASE_URL=%s', async (baseUrl, expectedUrl) => {
+    vi.stubEnv('VITE_API_BASE_URL', baseUrl);
+    vi.resetModules();
+    const { apiGet } = await import('@/api/client');
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await apiGet('/metrics');
+
+    expect(fetchMock).toHaveBeenCalledWith(expectedUrl, expect.objectContaining({ method: 'GET' }));
   });
 });

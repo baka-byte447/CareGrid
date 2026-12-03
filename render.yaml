@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: caregrid-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health/los
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: POSTGRES_SSLROOTCERT
+        value: /etc/secrets/supabase-ca.crt
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: CORS_ORIGINS
+        sync: false

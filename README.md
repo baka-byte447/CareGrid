@@ -1,271 +1,132 @@
 # CareGrid RL
 
-### A simulation-driven Reinforcement Learning platform for dynamic hospital bed, staff, and medical-resource allocation.
+**Hospital bed allocation, clinical operations and surge simulation**
 
-CareGrid RL is an academic healthcare operations project that uses Reinforcement Learning (RL) and Multi-Agent Reinforcement
-Learning (MARL) to help hospitals make better resource-allocation decisions under changing demand.
+Final B.Tech project · December 2026
 
-Instead of only predicting what might happen in a hospital, CareGrid RL focuses on the next operational decision:
+An acuity-4 patient can use either ICU or step-down. If the team assigns the last ICU bed, the next acuity-5 patient may have to wait. CareGrid makes that tradeoff visible: it estimates length of stay, checks the available beds and equipment, ranks feasible choices, and shows a clinician or operator why a particular bed was proposed. An authorized user makes the admission decision.
 
-> **Given the current patients, beds, staff, equipment, queues, and demand, what allocation should happen right now — and why?**
+[Panel walkthrough](#panel-walkthrough) · [Evaluation results](#evaluation-results) · [Run locally](#run-locally) · [Technical guide](docs/ml_rl_master_guide.md)
 
-The system models hospital operations as a constrained sequential decision-making problem. It combines a hospital simulation environment,
-prediction models, RL agents, a hard safety/constraint layer, explainable recommendations, and a web-based command-centre dashboard.
+## Panel walkthrough
 
-CareGrid RL is a **decision-support and simulation platform**, not an autonomous clinical system. Recommendations require human approval
-before they are considered executed.
+The seeded demo contains **1,000 synthetic patients, 100 beds, 45 staff records and 80 equipment records**. Sign in as the local administrator to present all four screens.
 
----
+| Screen | What to show the panel |
+|---|---|
+| **1. Command Centre** `/` | Start with occupancy, the admission queue and ventilator availability. A free bed alone cannot admit a patient who also needs isolation or a ventilator. |
+| **2. Admission Queue** `/queue` | Open a waiting patient. Compare **Rule-Based** with **DQN Safe**. The recommendation drawer shows the proposed tier, final tier, bed ID or WAIT, estimated stay, action scores and the reason a competing option was excluded or scored lower. |
+| **3. Bed Management and Audit Log** `/beds` · `/audit` | Approve a feasible recommendation and find the occupied bed. The persisted recommendation and audit trail link the decision to its operator. To demonstrate rejection, open another recommendation and enter a reason. |
+| **4. Surge Planner** `/surge` | Run a baseline, then select **Simulate adaptive surge and resource decisions** with the same duration and arrival multiplier. Compare waiting and utilization. The adaptive run also exposes event-driven decisions, staff fatigue and cleaning overtime. |
 
-# Current Status
+The planner runs a fresh in-memory hospital from synthetic CSVs. Changing its arrival rate leaves the admissions board available for the rest of the demonstration.
 
-_Last updated: 2026-11-23_
+## How CareGrid makes a decision
 
-**Data & simulation**
-- [x] Problem definition, architecture, repository structure
-- [x] Synthetic data generator (patients, beds, staff, equipment, events), arrival rates calibrated to the 100-bed hospital
-- [x] Virtual hospital simulator (discrete-event) with a text command-centre dashboard
-- [x] Rule-based allocation baseline (hard isolation / ventilator constraints)
-- [x] Metrics pipeline and experiment runner (wait times, utilization, turnover, constraint violations)
-- [x] Arrival-rate surge scenarios (normal / moderate / severe)
-- [x] Shortage scenarios (ICU, staff, equipment, combined crisis)
-
-**AI**
-- [x] Length-of-stay prediction (Random Forest, `ml/los`)
-- [x] Gymnasium RL environment (14- and 17-feature observations, fresh patient streams with held-out evaluation seeds, ~16k steps/s)
-- [x] Policy evaluation harness: baselines and learned agents scored by the same metrics (`python -m rl.evaluation.evaluate`)
-- [x] DQN agent trained on the simulator and compared with the baseline
-- [x] Safety layer (independent validation of every proposed action)
-- [x] 3-Agent Hierarchical MARL (Bed Agent + Surge Agent + Resource Manager Agent, `rl/marl`)
-
-**Application**
-- [x] PostgreSQL schema, Alembic migrations, CSV import
-- [x] FastAPI: patients, beds, staff, equipment, recommend, approve, reject, surge simulation, metrics, audit log
-- [x] Recommendations come from the same allocation code the simulator uses (`simulator/hospital/allocation_rules.py`)
-- [x] React dashboard: command centre, patient queue with approve flow, bed board, staff roster, equipment, audit log
-- [x] Surge capacity planner (`/surge`) and analytical reports (`/reports`)
-- [x] Reject / override with a reason (`POST /allocation/reject` with audit trail)
-- [x] RL + safety layer behind `/allocation/recommend` (selectable algorithm: `rule_based`, `dqn_safe`)
-- [x] Authentication (JWT, roles: admin, doctor, nurse, operator)
-- [ ] Mock FHIR endpoint
-- [ ] End-to-end demo
-
-**Quality**
-- [x] Automated tests: **305 tests passing** — simulator, metrics, load calibration, LOS model, Gymnasium env, DQN / Double DQN, safety layer, serving parity, MARL (Surge + Resource Manager), shortage scenarios
-
-### Quick start
-
-```bash
-# -- Setup -------------------------------------------------------------------
-pip install -r requirements-dev.txt            # backend + ML + RL + test deps
-
-# -- Simulator & rule-based baseline ------------------------------------------
-python -m simulator.hospital.run               # run simulator with rule-based baseline
-python -m experiments.run_experiment --scenario normal   # metrics (also: moderate_surge, severe_surge)
-
-# -- ML: Length-of-Stay predictor --------------------------------------------
-python -m ml.los.train                         # train LOS model once (model file is git-ignored)
-
-# -- RL: Train agents --------------------------------------------------------
-python -m rl.training.run_experiments          # run all factor experiments (X0-X7)
-python -m rl.training.train --factor x6_obs_v2 --steps 300000   # single factor
-
-# -- MARL: Train & benchmark 3-agent system ---------------------------------
-python -m rl.marl.train_marl                   # train Surge Agent & Resource Manager
-python -m rl.marl.evaluate_marl --streams 50   # 50-seed benchmark across 7 scenarios
-
-# -- RL: Diagnose & evaluate -------------------------------------------------
-python -m rl.evaluation.diagnose --model rl/agents/models/x6_obs_v2/best.zip --mode surge
-python -m rl.evaluation.evaluate --policy rule_based --mode normal
-python -m rl.evaluation.compare --policies b1,h1,h2,h3 \
-    --agent rl/agents/models/x6_obs_v2/best.zip --safe \
-    --split eval --final --streams 50          # 50-stream held-out benchmark
-
-# -- Backend & Frontend -------------------------------------------------------
-uvicorn backend.api.main:app --reload          # FastAPI server  ->  http://localhost:8000
-cd frontend && npm install && npm run dev      # React dashboard ->  http://localhost:5173
-
-# -- Test suite --------------------------------------------------------------
-python -m pytest tests --ignore=tests/test_backend -q   # 305 tests, ~50 s
+```mermaid
+flowchart TD
+    A["Waiting patient and current hospital inventory"] --> B["FastAPI builds a hospital snapshot"]
+    B --> C["Random Forest estimates length of stay"]
+    B --> D["Check tier, isolation, bed and ventilator availability"]
+    C --> E["Masked DQN scores ICU, step-down, ward and WAIT"]
+    D --> E
+    E --> F["Independent safety review"]
+    F --> G["Save bed recommendation, scores and explanation"]
+    G --> H{"Operator decision"}
+    H -->|Approve| I["Recheck resources and record admission"]
+    H -->|Reject| J["Record reason and decision history"]
 ```
 
-Work happens on short-lived `feature/<area>-<desc>` branches merged into `main` by pull request; `main` must always run.
+**Live bed recommendations.** The serving model is X6 Masked DQN. A shared 17-feature observation builder keeps training and inference aligned. The API runs the exported network with NumPy. An independent safety review can override a proposal, including an avoidable WAIT for a critical patient. The drawer explains the alternative using the model scores and resource checks. If the bed policy fails to load, the service labels its rule-based fallback. [Serving implementation](rl/serving/service.py) · [Safety layer](safety/layer.py)
 
-### Database configuration
+**Adaptive surge simulation.** The bed agent chooses a tier for each pending patient. The surge agent selects NORMAL or SURGE mode, which can reserve ICU capacity. The resource manager can expedite cleaning, mobilize a maintenance ventilator, float staff or hold. The upper agents normally act every ten bed decisions and can wake earlier during critical events. The planner uses feasibility masks and engine checks. The held-out safe MARL benchmark additionally applies the independent safety review to bed proposals. [Coordinator](rl/marl/multi_agent_env.py) · [Benchmark implementation](rl/marl/evaluate_marl.py)
 
-CareGrid and Alembic use `DATABASE_URL` first, then the legacy `POSTGRES_USER`,
-`POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT`, and `POSTGRES_DB` settings.
-With no PostgreSQL configuration, development uses `caregrid.db` at the repository
-root. Set `SQLITE_DATABASE_URL` to use a different local SQLite file.
+**Clinical and operational workflows.** Encounter and assignment history covers intake, transfers, discharge, bed cleaning and equipment release. The dashboard includes the staff roster, equipment inventory, reports and role-based administration. FHIR R4 intake accepts supported Encounter resources and transaction Bundles. Adult inpatient telemetry computes NEWS2, accepts an optional classic SOFA assessment and records an ICU transfer request when its escalation criteria are met. [Lifecycle service](backend/services/patient_lifecycle.py) · [FHIR profile](backend/api/fhir.py) · [Telemetry](backend/api/telemetry.py)
 
-For Supabase, set `APP_ENV=production` and store the PostgreSQL URL from the
-project's **Connect** dialog in the deployment secret `DATABASE_URL`.
-Use the database password and percent-encode reserved characters in it (for
-example, `@` becomes `%40`). Copy the exact host, port, database, and username
-shown in the dashboard. Pooler usernames typically include the project reference.
-See [Supabase connection options](https://supabase.com/docs/guides/database/connecting-to-postgres).
+## Evaluation results
 
-| Connection | Typical endpoint | When to use |
-|---|---|---|
-| Direct | `db.<project-ref>.supabase.co:5432` | Long-running API and Alembic from a network with IPv6 or the Supabase IPv4 add-on |
-| Shared session pooler | Dashboard pooler host on `5432` | Long-running API and Alembic from an IPv4-only network |
-| Transaction pooler | Dashboard endpoint on `6543` | Short-lived, transaction-scoped API work |
+**The largest measured gain came during equipment shortage.** Across 50 paired synthetic streams, the three-agent policy reduced mean acuity-weighted waiting from **674.42 to 252.39 minutes** versus the bed DQN with safety. In this simulator the resource manager can return a ventilator to service, expanding the set of feasible admissions. Under normal demand the two learned policies were effectively tied, and the lowest-feasible-tier heuristic achieved the shortest wait.
 
-Download the CA certificate from Supabase **Database Settings**, make it
-available to the API and migration processes, and set `POSTGRES_SSLROOTCERT` to
-its absolute path. You can also supply the percent-encoded path as `sslrootcert`
-in `DATABASE_URL`. Supabase and production connections default to
-`sslmode=verify-full`, which verifies the server certificate and hostname.
-See [Supabase SSL configuration](https://supabase.com/docs/guides/platform/ssl-enforcement).
+![Paired change in acuity-weighted wait across seven scenarios. Equipment shortage shows a 422-minute reduction and combined crisis a 182-minute reduction. Normal demand and staff shortage are close to zero.](docs/results/marl_wait_difference.png)
 
-For example, a shared session connection uses this URL format:
+Mean acuity-weighted wait in minutes, including elapsed waits for patients still queued at the evaluation horizon. Lower is better. Each policy faced the same 50 streams within each scenario.
 
-```text
-postgresql://postgres.<project-ref>:<encoded-password>@<dashboard-pooler-host>:5432/postgres?sslmode=verify-full
+| Scenario | Rules (B1) | Lowest feasible tier (H1) | Bed DQN + safety | Three agents + safety |
+|---|---:|---:|---:|---:|
+| Normal demand | 419.43 | **180.84** | 253.27 | 253.32 |
+| Moderate surge | 3,488.41 | **3,143.98** | 3,287.03 | 3,272.45 |
+| Severe surge | 14,532.16 | 14,473.73 | 14,468.45 | **14,455.83** |
+| ICU shortage | 2,225.31 | **1,591.13** | 1,675.51 | 1,671.39 |
+| Equipment shortage | 771.73 | 553.99 | 674.42 | **252.39** |
+| Staff shortage | 568.51 | **298.12** | 359.60 | 359.53 |
+| Combined crisis | 7,184.47 | **6,687.42** | 6,950.41 | 6,768.73 |
+
+The equipment-shortage reduction was **422.03 minutes**, with a paired 95% bootstrap interval of **303.85–551.48 minutes**. The benchmark recorded zero allocation-audit violations for the displayed policies. These results measure operations in the synthetic hospital. [Full benchmark and intervals](docs/results/marl_evaluation.md) · [Chart and table data](experiments/results/curated/marl_evaluation.json) · [Audit checks](simulator/metrics/audit.py)
+
+The **length-of-stay predictor** achieved **0.7242 days MAE**, **0.9622 days RMSE** and **0.8259 R²** on 5,000 held-out synthetic patients. It uses five intake attributes: age group, specialty, acuity, isolation requirement and ventilator requirement. The simulator’s realized stay is reserved for scheduling discharge. [LOS model metadata](ml/los/models/los_rf_v1.metadata.json)
+
+## Run locally
+
+### Requirements
+
+| Component | Local setup |
+|---|---|
+| API and simulation | Python 3.13 with a virtual environment for the commands below. The deployment Dockerfile uses Python 3.11. Runtime requirements pin scikit-learn 1.9.1 to match the bundled LOS model. |
+| Dashboard | Node.js 22.14 and npm work with the checked-in frontend. Install from its lockfile with `npm ci`. |
+| Database | SQLite for a local demonstration. Production uses PostgreSQL with Alembic migrations. |
+| Models | The repository includes the fitted LOS pipeline and the NumPy bed, surge and resource policies. The demo runs directly from these artifacts. |
+
+### 1. Start the API from the repository root
+
+These commands use **PowerShell** and an empty local demo database. The explicit development settings keep the demo separate from any PostgreSQL settings in a deployment environment file.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements-runtime.txt
+
+$env:APP_ENV = "development"
+$env:DATABASE_URL = "sqlite:///./caregrid-demo.db"
+$env:JWT_SECRET_KEY = python -c "import secrets; print(secrets.token_hex(32))"
+$env:CORS_ORIGINS = "http://localhost:5173"
+
+python -m alembic upgrade head
+python -m backend.import_data
+python -m backend.create_admin
+python -m uvicorn backend.api.main:app --reload
 ```
 
-CareGrid uses psycopg2 with ordinary cursors. For transaction pooling, keep
-database operations within transactions and avoid session state that must
-survive across them, such as persistent `SET` values, temporary tables, and
-prepared statements. Use a direct or session URL for `alembic upgrade head`.
+The import and interactive administrator creation are **first-run steps**. On later starts, reuse the database, set the environment variables and launch Uvicorn. A newly generated JWT secret requires signing in again. Check the fitted model at [LOS health](http://localhost:8000/health/los) and inspect the endpoints at [API docs](http://localhost:8000/docs).
 
-### Production API image
+### 2. Start the dashboard in a second terminal
 
-Build with `docker build -t caregrid-api .`. The image installs
-`requirements-runtime.txt` and bundles the trained LOS model, the three serving
-policies, and the four synthetic CSVs read by the surge endpoint. The API listens
-on port 8000 by default and reads `PORT` when the hosting platform supplies it.
-
-Set `DATABASE_URL`, `POSTGRES_SSLROOTCERT`, `JWT_SECRET_KEY`, and
-`CORS_ORIGINS` in the deployment environment. Mount the database CA
-certificate at the configured path with read access for the container user.
-Run `alembic upgrade head` from the image as a separate deployment step using a
-direct or session database connection. Check `/health/los` for `status: trained`.
-
-# Overview
-
-Hospital resources are limited and constantly changing.
-
-At any given time, a hospital may need to coordinate:
-
-- ICU and general beds
-- Isolation-capable beds
-- Emergency admissions
-- Nurses with different skills and workloads
-- Ventilators and telemetry units
-- Diagnostic equipment
-- Patient transfers
-- Discharges
-- Sudden demand surges
-
-Traditional manual or static allocation strategies can become inefficient when the hospital state changes quickly.
-
-CareGrid RL addresses this problem by treating resource allocation as a **sequential decision-making problem**.
-
-The platform maintains a simulated hospital state, evaluates available actions, removes unsafe actions using hard constraints,
-and uses RL policies to recommend feasible allocations.
-
-The recommendation is then presented to an authorized human operator for approval.
-
----
-
-# Why CareGrid RL?
-
-Existing hospital-capacity systems already demonstrate the value of predictive analytics and workflow automation.
-
-The research focus of CareGrid RL is narrower:
-
-> **Move from predicting hospital conditions to optimizing operational decisions under changing conditions
-> and coupled resource constraints.**
-
-For example:
-
-**A prediction model might estimate:**
-Patient P101  
-Expected Length of Stay: 4.2 days
-
-**CareGrid RL goes one step further:**
-```
-Patient P101
-|
-v
-Current hospital state
-|
-+-- Available beds
-+-- ICU capacity
-+-- Staff availability
-+-- Equipment availability
-+-- Waiting patients
-+-- Current demand
-|
-v
-RL Decision Engine
-|
-v
-Safety / Constraint Layer
-|
-v
-Recommended allocation
-```
----
-
-#### Project Goals
-The main goal is to design, implement, and evaluate a simulation-driven Multi-Agent Reinforcement Learning platform that can coordinate:
-
-- Hospital beds
-- Clinical staff
-- High-demand medical equipment
-- Surge response
-
-while respecting hard clinical and operational constraints.
-
-The system is evaluated against progressively stronger baselines rather than assuming that MARL is automatically better.
-
-#### Safety Constraint Layer
-
-RL agents are never allowed to freely execute every possible action.
-
-Before an action is accepted:
-```
-All possible actions
-|
-v
-Hard constraints
-|
-v
-Invalid actions removed
-|
-v
-RL agent selects from feasible actions
-|
-v
-Final validation
-|
-v
-Recommendation
+```powershell
+cd frontend
+npm ci
+npm run dev
 ```
 
-This action-masking approach prevents the RL policy from intentionally or accidentally selecting an invalid allocation.
+Open [CareGrid on localhost](http://localhost:5173) and sign in with the administrator account you created. Leave `VITE_API_BASE_URL` unset for this setup so Vite proxies `/api` requests to port 8000.
 
----
+### 3. Run the simulator or tests
 
-## Architecture Overview
+From the repository root with the virtual environment active:
 
-```
-┌─────────────┐     ┌──────────────┐     ┌─────────────┐
-│  React +    │────▶│  FastAPI      │────▶│ PostgreSQL  │
-│  Vite       │◀────│  Backend      │◀────│             │
-│  Dashboard  │     │               │     └─────────────┘
-└─────────────┘     │  ┌──────────┐ │
-                    │  │ RL Agent │ │     ┌─────────────┐
-                    │  │ (SB3)   │◀┼────▶│ Hospital    │
-                    │  └──────────┘ │     │ Simulator   │
-                    └──────────────┘     └─────────────┘
+```powershell
+python -m simulator.hospital.run
+python -m pip install -r requirements-dev.txt
+python -m pytest tests -q
 ```
 
-- **Simulator**: Discrete-time hospital simulation with synthetic patients, beds, staff, equipment
-- **RL Agent**: DQN/PPO agent (Stable-Baselines3) trained on the simulator via a Gymnasium environment
-- **Backend**: FastAPI with synchronous SQLAlchemy, PostgreSQL in production, and SQLite for local development
-- **Frontend**: React + Vite dashboard with Recharts visualizations
+For DQN training, additionally install `rl/requirements-train.txt`. To inspect the configured experiments, run `python -m rl.training.run_experiments --list`. From `frontend/`, use `npm test` for component tests and `npm run build` for the TypeScript check and production bundle.
 
----
+## Deployment and project reference
+
+The deployment configuration targets a Vercel frontend, a Render Docker API and Supabase PostgreSQL. Set `VITE_API_BASE_URL` for the frontend. Configure `APP_ENV=production`, `DATABASE_URL`, the database CA path in `POSTGRES_SSLROOTCERT`, `JWT_SECRET_KEY` and the exact frontend origin in `CORS_ORIGINS` for the API. Apply `alembic upgrade head` using a direct or session database connection. The API health check is `/health/los`. [Deployment guide](docs/deployment.md) · [Dockerfile](Dockerfile) · [Render configuration](render.yaml)
+
+| Panel question | Where to look |
+|---|---|
+| How do arrivals, cleaning and shortages change hospital capacity? | [Discrete-event simulator](simulator/hospital/engine.py) · [Shortage scenarios](simulator/hospital/scenarios.py) |
+| How were the models trained, selected and exported? | [ML/RL presentation guide](docs/ml_rl_master_guide.md) · [Function reference](docs/ml_rl_source_reference.md) |
+| Why keep the current serving agents? | [Held-out DQN evaluation](docs/results/phase8_final_evaluation.md) · [Adaptive candidate comparison](docs/results/adaptive_marl_v1.md) |
+| How does a recommendation reach the operator? | [FastAPI routes](backend/api/main.py) · [Recommendation drawer](frontend/src/pages/RecommendationDrawer.tsx) |

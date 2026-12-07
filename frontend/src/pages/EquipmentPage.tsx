@@ -38,7 +38,10 @@ export const EquipmentPage: React.FC = () => {
   const [selectedPatientId, setSelectedPatientId] = useState('');
 
   const admittedPatients = useMemo(
-    () => (patientsData || []).filter((p) => p.current_status === 'ADMITTED'),
+    () =>
+      (patientsData || [])
+        .filter((p) => p.current_status === 'ADMITTED')
+        .sort((a, b) => b.patient_id.localeCompare(a.patient_id)),
     [patientsData]
   );
 

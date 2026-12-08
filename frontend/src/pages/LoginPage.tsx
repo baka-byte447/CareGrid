@@ -1,14 +1,13 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
-import { Lock, ShieldCheck, KeyRound } from 'lucide-react';
+import { ArrowLeft, Lock, ShieldCheck, KeyRound } from 'lucide-react';
 import { useAuth } from '@/auth/AuthContext';
 import { ApiRequestError } from '@/api/client';
 
 export const LoginPage: React.FC = () => {
-  const navigate = useNavigate();
   const { login } = useAuth();
 
   const [username, setUsername] = useState('');
@@ -24,7 +23,6 @@ export const LoginPage: React.FC = () => {
 
     try {
       await login(username.trim(), password);
-      navigate('/', { replace: true });
     } catch (err) {
       if (err instanceof ApiRequestError) {
         setError(
@@ -130,6 +128,10 @@ export const LoginPage: React.FC = () => {
           <p className="text-center text-xs text-text-muted">
             Account access is managed by the hospital administrator.
           </p>
+          <Link to="/" className="flex items-center justify-center gap-2 text-xs font-medium text-brand-primary hover:underline">
+            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            Back to CareGrid
+          </Link>
         </CardContent>
       </Card>
     </div>

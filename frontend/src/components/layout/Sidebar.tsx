@@ -31,7 +31,7 @@ interface NavItem {
 const navItems: NavItem[] = [
   {
     label: 'Command Centre',
-    path: '/',
+    path: '/command-centre',
     icon: LayoutDashboard,
     section: 'operations',
     allowedRoles: ['admin', 'doctor', 'nurse', 'operator'],

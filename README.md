@@ -14,7 +14,7 @@ The seeded demo contains **1,000 synthetic patients, 100 beds, 45 staff records 
 
 | Screen | What to show the panel |
 |---|---|
-| **1. Command Centre** `/` | Start with occupancy, the admission queue and ventilator availability. A free bed alone cannot admit a patient who also needs isolation or a ventilator. |
+| **1. Command Centre** `/command-centre` | Start with occupancy, the admission queue and ventilator availability. A free bed alone cannot admit a patient who also needs isolation or a ventilator. |
 | **2. Admission Queue** `/queue` | Open a waiting patient. Compare **Rule-Based** with **DQN Safe**. The recommendation drawer shows the proposed tier, final tier, bed ID or WAIT, estimated stay, action scores and the reason a competing option was excluded or scored lower. |
 | **3. Bed Management and Audit Log** `/beds` · `/audit` | Approve a feasible recommendation and find the occupied bed. The persisted recommendation and audit trail link the decision to its operator. To demonstrate rejection, open another recommendation and enter a reason. |
 | **4. Surge Planner** `/surge` | Run a baseline, then select **Simulate adaptive surge and resource decisions** with the same duration and arrival multiplier. Compare waiting and utilization. The adaptive run also exposes event-driven decisions, staff fatigue and cleaning overtime. |

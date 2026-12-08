@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 
 test.describe('CareGrid Bed Allocation Approval Flow', () => {
   test('displays command centre without hospital header text and with KPI metrics', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/command-centre');
 
     // Check title and header
     await expect(page).toHaveTitle(/CareGrid/);

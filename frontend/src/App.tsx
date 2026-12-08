@@ -12,6 +12,7 @@ import { ReportsPage } from '@/pages/ReportsPage'
 import { AuditLogPage } from '@/pages/AuditLogPage'
 import { AdminPage } from '@/pages/AdminPage'
 import { LoginPage } from '@/pages/LoginPage'
+import { LandingPage } from '@/pages/LandingPage'
 
 import { ProtectedRoute } from './auth/ProtectedRoute'
 import { useAuth } from './auth/AuthContext'
@@ -29,7 +30,7 @@ function LoginRoute() {
   }
 
   if (isAuthenticated) {
-    return <Navigate to="/" replace />
+    return <Navigate to="/command-centre" replace />
   }
 
   return <LoginPage />
@@ -53,16 +54,12 @@ const ADMIN_ONLY: UserRole[] = ['admin']
 export const App: React.FC = () => {
   return (
     <Routes>
+      <Route path="/" element={<LandingPage />} />
       <Route path="/login" element={<LoginRoute />} />
 
       <Route element={<ProtectedRoute />}>
-        <Route path="/" element={<AppShell />}>
-          <Route index element={<CommandCentrePage />} />
-
-          <Route
-            path="command-centre"
-            element={<Navigate to="/" replace />}
-          />
+        <Route element={<AppShell />}>
+          <Route path="command-centre" element={<CommandCentrePage />} />
 
           <Route element={<ProtectedRoute allowedRoles={ALL_ROLES} />}>
             <Route path="queue" element={<AdmissionQueuePage />} />

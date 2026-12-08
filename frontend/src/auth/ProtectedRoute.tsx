@@ -28,7 +28,7 @@ export function ProtectedRoute({
     allowedRoles &&
     (!user || !allowedRoles.includes(user.role))
   ) {
-    return <Navigate to="/" replace />
+    return <Navigate to="/command-centre" replace />
   }
 
   return <Outlet />

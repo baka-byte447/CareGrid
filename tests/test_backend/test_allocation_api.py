@@ -237,6 +237,7 @@ def test_approve_rejects_wrong_tier_and_non_isolation_beds(client, db_session):
 
 
 def test_approve_rule_based_recommendation_records_assignments_and_traceability(client, db_session):
+    assert client.get("/metrics").json()["approved_allocations"] == 0
     patient = db_session.query(Patient).filter(
         Patient.current_status == "WAITING",
         Patient.acuity == 5,
@@ -244,6 +245,7 @@ def test_approve_rule_based_recommendation_records_assignments_and_traceability(
     ).first()
     recommendation, response, encounter = _prepare_recommendation(client, db_session, patient)
     original_reason = recommendation.reason
+    assert client.get("/metrics").json()["approved_allocations"] == 0
     original_q_values = recommendation.q_values
     doctor_id = db_session.query(User).filter(User.username == "test_doctor").one().id
 
@@ -292,7 +294,12 @@ def test_approve_rule_based_recommendation_records_assignments_and_traceability(
         AuditLog.action == "APPROVED",
     ).one()
     assert audit.algorithm == recommendation.algorithm
+    assert db_session.query(AuditLog).filter_by(
+        patient_id=patient.patient_id, bed_id=audit.bed_id, action="ADMITTED",
+    ).count() == 1
+    assert client.get("/metrics").json()["approved_allocations"] == 1
     assert _approve_recommendation(client, response).status_code == 409
+    assert client.get("/metrics").json()["approved_allocations"] == 1
 
 
 def test_approve_dqn_safe_recommendation_revalidates_safety(client, db_session, monkeypatch):
@@ -339,12 +346,14 @@ def test_approve_dqn_safe_recommendation_revalidates_safety(client, db_session, 
         "reason": recommendation.reason,
     }
 
+    assert client.get("/metrics").json()["approved_allocations"] == 0
     approved = _approve_recommendation(client, result)
     assert approved.status_code == 200, approved.text
     db_session.refresh(recommendation)
     assert recommendation.decision_status == "APPROVED"
     db_session.refresh(encounter)
     assert encounter.los_estimate_days == 1.3
+    assert client.get("/metrics").json()["approved_allocations"] == 1
     patient_rows = {row["patient_id"]: row for row in client.get("/patients").json()["patients"]}
     bed_rows = {row["bed_id"]: row for row in client.get("/beds").json()["beds"]}
     assert patient_rows[patient.patient_id]["predicted_los"] == 1.3
@@ -595,9 +604,11 @@ def test_approve_rolls_back_lifecycle_writes_if_finalization_fails(client, db_se
         original_approve(*args, **kwargs)
         raise LifecycleConflict("injected finalization failure")
 
+    assert client.get("/metrics").json()["approved_allocations"] == 0
     monkeypatch.setattr(api_main, "approve_encounter", fail_after_lifecycle_flush)
     approved = _approve_recommendation(client, response)
     assert approved.status_code == 409
+    assert client.get("/metrics").json()["approved_allocations"] == 0
     db_session.refresh(recommendation)
     db_session.refresh(patient)
     db_session.refresh(encounter)
@@ -753,6 +764,7 @@ def _create_rejectable_recommendation(db_session, patient):
 
 
 def test_reject_allocation(client, db_session):
+    assert client.get("/metrics").json()["approved_allocations"] == 0
     p = db_session.query(Patient).filter(Patient.current_status == "WAITING").first()
     recommendation = _create_rejectable_recommendation(db_session, p)
     original = {
@@ -802,6 +814,7 @@ def test_reject_allocation(client, db_session):
     ).one()
     assert audit is not None
     assert audit.algorithm == "operator_override"
+    assert client.get("/metrics").json()["approved_allocations"] == 0
     assert audit.bed_id == recommendation.recommended_bed_id
 
 
@@ -915,3 +928,9 @@ def test_reject_allocation_requires_recommended_bed(client, db_session):
     assert response.status_code == 409
     db_session.refresh(recommendation)
     assert recommendation.decision_status is None
+
+
+def test_decision_without_admission_does_not_count(client, db_session):
+    db_session.add(AuditLog(action="APPROVED", patient_id="LEGACY"))
+    db_session.commit()
+    assert client.get("/metrics").json()["approved_allocations"] == 0

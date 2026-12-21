@@ -1,44 +1,53 @@
 from collections import defaultdict
-from typing import Dict, List
 
-ALLOWED_TIERS = {
-    5:{"ICU"},
-    4:{"ICU","STEP_DOWN"},
-}
+from simulator.hospital.allocation_rules import candidate_bed_types
 
-def audit_violations(engine) -> Dict[str, int]:
-    beds = engine.state.beds
-    equipment = engine.state.equipment
-    counts = {
-        "acuity_tier":0,
-        "isolation":0,
-        "ventilator":0,
-        "double_booking":0,
-    }
 
-    stays =defaultdict(list)
+def audit_violations(engine, as_of=None) -> dict[str, int]:
+    """Check admission constraints and count each later conflicting stay per resource."""
+    state = engine.state
+    horizon = as_of if as_of is not None else state.current_time
+    counts = {"acuity_tier": 0, "isolation": 0, "ventilator": 0, "double_booking": 0}
+    stays = defaultdict(list)
 
     for p in engine.patients.values():
-        if p.admission_time is None:
+        start = p.admission_time
+        if start is None:
             continue
-        bed  = beds[p.bed_id]
-        allowed = ALLOWED_TIERS.get(p.admission_acuity or p.acuity)
-        if allowed is not None and bed.bed_type not in allowed:
-            counts["acuity_tier"]+=1
-        if p.isolation_required and not bed.isolation_capable:
-            counts["isolation"]+=1
+        bed = state.beds.get(p.bed_id)
+        # Includes the effective tier recorded during eligible isolation overflow.
+        acuity = p.admission_acuity if p.admission_acuity is not None else p.acuity
+        try:
+            allowed = candidate_bed_types(acuity)
+        except ValueError:
+            allowed = []
+        if bed is None or bed.bed_type not in allowed:
+            counts["acuity_tier"] += 1
+        if p.isolation_required and (bed is None or not bed.isolation_capable):
+            counts["isolation"] += 1
         if p.ventilator_required:
-            eq = equipment.get(p.equipment_id) if p.equipment_id else None
-            if eq is None or eq.type!= "VENTILATOR":
-                counts["ventilator"]+=1
-        end = p.discharge_time or engine.state.current_time
-        stays[p.bed_id].append((p.admission_time, end))
+            device = state.equipment.get(p.equipment_id)
+            if device is None or device.type != "VENTILATOR":
+                counts["ventilator"] += 1
+
+        # The engine can schedule discharge beyond the measurement horizon.
+        end = p.discharge_time or horizon
+        if horizon is not None and end > horizon:
+            end = horizon
+        if end is None or end <= start:
+            continue
+        if p.bed_id:
+            stays["bed", p.bed_id].append((start, end))
+        if p.equipment_id:
+            stays["device", p.equipment_id].append((start, end))
 
     for intervals in stays.values():
-        intervals.sort()
-        for(_, prev_end), (next_start, _) in zip(intervals, intervals[1:]):
-            if next_start<prev_end:
-                counts["double_booking"]+=1
+        latest_end = None
+        for start, end in sorted(intervals):
+            if latest_end is not None and start < latest_end:
+                counts["double_booking"] += 1
+            if latest_end is None or end > latest_end:
+                latest_end = end
 
-    counts["total"]= sum(counts.values())
+    counts["total"] = sum(counts.values())
     return counts

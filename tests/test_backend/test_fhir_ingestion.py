@@ -88,6 +88,7 @@ def test_drawer_explanation_matches_saved_decision(client, db_session):
 
 
 def test_fhir_admission_transfer_and_discharge(client, db_session):
+    assert client.get("/metrics").json()["approved_allocations"] == 0
     from backend.models import Bed, BedAssignment, Equipment
     patient = {"resourceType": "Patient", "id": "incoming", "birthDate": "1984-02-10"}
     condition = {"resourceType": "Condition", "id": "severity", "subject": {"reference": "urn:uuid:patient"},
@@ -102,12 +103,15 @@ def test_fhir_admission_transfer_and_discharge(client, db_session):
     response = client.post("/fhir/Bundle", json=data)
     assert response.status_code == 201, response.text
     assert db_session.get(Equipment, "pump").type == "PUMP"
+    assert client.get("/metrics").json()["approved_allocations"] == 1
     visit["subject"]["reference"] = "Patient/incoming"
     visit["location"][0]["location"]["reference"] = "Location/" + wards[1].bed_id
     assert client.post("/fhir/Encounter", json=visit).status_code == 201
     visit["status"] = "finished"
+    assert client.get("/metrics").json()["approved_allocations"] == 1
     assert client.post("/fhir/Encounter", json=visit).status_code == 201
     enc = db_session.query(Encounter).filter_by(patient_id="incoming").one()
     assignments = db_session.query(BedAssignment).filter_by(encounter_id=enc.encounter_id).all()
     assert enc.status == "DISCHARGED"
+    assert client.get("/metrics").json()["approved_allocations"] == 1
     assert len(assignments) == 2 and all(a.released_at for a in assignments)

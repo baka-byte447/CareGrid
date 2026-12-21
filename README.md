@@ -19,6 +19,8 @@ The seeded demo contains **1,000 synthetic patients, 100 beds, 45 staff records 
 | **3. Bed Management and Audit Log** `/beds` · `/audit` | Approve a feasible recommendation and find the occupied bed. The persisted recommendation and audit trail link the decision to its operator. To demonstrate rejection, open another recommendation and enter a reason. |
 | **4. Surge Planner** `/surge` | Run a baseline, then select **Simulate adaptive surge and resource decisions** with the same duration and arrival multiplier. Compare waiting and utilization. The adaptive run also exposes event-driven decisions, staff fatigue and cleaning overtime. |
 
+**Allocations Made** (`GET /metrics` field `approved_allocations`) counts completed admissions cumulatively. Each lifecycle `ADMITTED` event adds one, including FHIR admissions, legacy approvals and later visits by the same patient. Recommendations, rejections, transfers and discharges leave the count unchanged. The separate `APPROVED` event preserves decision history. Older records with only `APPROVED` are excluded because they cannot establish a completed admission.
+
 The planner runs a fresh in-memory hospital from synthetic CSVs. Changing its arrival rate leaves the admissions board available for the rest of the demonstration.
 
 ## How CareGrid makes a decision
@@ -65,6 +67,12 @@ The equipment-shortage reduction was **422.03 minutes**, with a paired 95% boots
 
 The **length-of-stay predictor** achieved **0.7242 days MAE**, **0.9622 days RMSE** and **0.8259 R²** on 5,000 held-out synthetic patients. It uses five intake attributes: age group, specialty, acuity, isolation requirement and ventilator requirement. The simulator’s realized stay is reserved for scheduling discharge. [LOS model metadata](ml/los/models/los_rf_v1.metadata.json)
 
+### Reading simulator audit results
+
+The audit checks admission acuity against the standard tiers (1 and 2 ward, 3 ward or step-down, 4 step-down or ICU, 5 ICU), isolation capability and required ventilators. Later deterioration leaves the admission check unchanged. With isolation overflow enabled and no available isolation ward bed, the environment records effective admission acuity 3 for a low-acuity isolation placement in isolation step-down. Older traces without admission acuity fall back to patient acuity and cannot reliably establish overflow or earlier acuity.
+
+`double_booking` counts each later overlapping stay once per bed or assigned device, even inside a longer stay. Sharing both adds two. Stays run from admission up to but excluding discharge, capped at the evaluation time (otherwise the simulator clock). An exact handoff adds zero. `total` sums the four categories. The historical benchmark above predates full tier and device checks. Reevaluate its zero-violation results before relying on them under these rules.
+
 ## Run locally
 
 ### Requirements
@@ -96,6 +104,8 @@ python -m backend.create_admin
 python -m uvicorn backend.api.main:app --reload
 ```
 
+Fresh demo imports start with **zero occupancy** and 1,000 waiting encounters. The bundled CSV snapshot has no patient links for 73 occupied beds and 42 devices in use, so the demo makes those resources available. Nine beds remain in cleaning and ten devices remain in maintenance. The importer refuses populated tables and leaves existing databases untouched. Reconciliation cannot infer missing patient links. The simulator still reads the original CSVs.
+
 The import and interactive administrator creation are **first-run steps**. On later starts, reuse the database, set the environment variables and launch Uvicorn. A newly generated JWT secret requires signing in again. Check the fitted model at [LOS health](http://localhost:8000/health/los) and inspect the endpoints at [API docs](http://localhost:8000/docs).
 
 ### 2. Start the dashboard in a second terminal
@@ -119,6 +129,18 @@ python -m pytest tests -q
 ```
 
 For DQN training, additionally install `rl/requirements-train.txt`. To inspect the configured experiments, run `python -m rl.training.run_experiments --list`. From `frontend/`, use `npm test` for component tests and `npm run build` for the TypeScript check and production bundle.
+
+### Authenticated browser tests
+
+Activate the Python environment with the backend dependencies installed. Run these commands from `frontend/` with that environment still active.
+
+```powershell
+npm ci
+npx playwright install chromium --only-shell
+npm run test:e2e -- --retries=0
+```
+
+Each test starts its own Vite and FastAPI servers on loopback, migrates a new temporary SQLite database and signs in with a generated password for a synthetic account. The fixture closes both servers and removes the database on teardown. No running development server, demo import or local credentials are needed.
 
 ## Deployment and project reference
 

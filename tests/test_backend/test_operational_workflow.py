@@ -100,6 +100,7 @@ def test_full_operational_workflow_lifecycle(client, db_session):
     assert rec_resp.status_code == 200
     bed_1_id = rec_resp.json()["recommended_bed_id"]
     assert bed_1_id is not None
+    assert client.get("/metrics").json()["approved_allocations"] == 0
 
     approve_resp = client.post(
         "/allocation/approve",
@@ -138,7 +139,7 @@ def test_full_operational_workflow_lifecycle(client, db_session):
     # Metrics must reflect the ADMITTED audit record in approved_allocations
     metrics_resp = client.get("/metrics")
     assert metrics_resp.status_code == 200
-    assert metrics_resp.json()["approved_allocations"] >= 1
+    assert metrics_resp.json()["approved_allocations"] == 1
 
     # 3. Nurse assigns an additional monitor, then releases it early
     monitor = Equipment(
@@ -186,6 +187,7 @@ def test_full_operational_workflow_lifecycle(client, db_session):
         json={"destination_bed_id": bed_2.bed_id, "release_reason": "isolation unit move"},
     )
     assert transfer_resp.status_code == 200, transfer_resp.text
+    assert client.get("/metrics").json()["approved_allocations"] == 1
     assert transfer_resp.json() == {
         "patient_id": "WF0001",
         "encounter_id": encounter_id,
@@ -234,6 +236,7 @@ def test_full_operational_workflow_lifecycle(client, db_session):
         json={"patient_id": "WF0002", "bed_id": bed_1_id},
     )
     assert blocked_approve.status_code == 409
+    assert client.get("/metrics").json()["approved_allocations"] == 1
 
     # Operator completes cleaning on bed 1 -> bed 1 becomes AVAILABLE
     clean_resp = client.post(f"/beds/{bed_1_id}/cleaning-complete", headers=operator_headers)
@@ -247,10 +250,12 @@ def test_full_operational_workflow_lifecycle(client, db_session):
         json={"patient_id": "WF0002", "bed_id": bed_1_id},
     )
     assert ok_approve.status_code == 200
+    assert client.get("/metrics").json()["approved_allocations"] == 2
 
     # 5. Doctor discharges WF0001 -> releases bed + equipment, bed enters CLEANING, patient stays DISCHARGED
     discharge_resp = client.post("/patients/WF0001/discharge")
     assert discharge_resp.status_code == 200, discharge_resp.text
+    assert client.get("/metrics").json()["approved_allocations"] == 2
     discharge_body = discharge_resp.json()
     assert discharge_body["patient_id"] == "WF0001"
     assert discharge_body["encounter_id"] == encounter_id
@@ -279,6 +284,18 @@ def test_full_operational_workflow_lifecycle(client, db_session):
     assert client.post("/allocation/approve", json={"patient_id": "WF0001", "bed_id": bed_1_id}).status_code == 409
     assert client.post("/allocation/reject", json={"patient_id": "WF0001", "reason": "Not waiting"}).status_code == 409
     assert client.post("/patients/WF0001/discharge").status_code == 409
+    assert client.get("/metrics").json()["approved_allocations"] == 2
+
+    # A new visit for the same patient counts once more.
+    intake = client.post("/patients/intake", headers=nurse_headers, json={
+        "patient_id": "WF0001", "age_group": "36-50", "acuity": 5,
+        "specialty": "Pulmonology", "isolation_required": True, "ventilator_required": True,
+    })
+    assert intake.status_code == 201
+    assert intake.json()["encounter_id"] != encounter_id
+    assert client.post(f"/beds/{bed_2.bed_id}/cleaning-complete", headers=operator_headers).status_code == 200
+    assert client.post("/allocation/approve", json={"patient_id": "WF0001", "bed_id": bed_2.bed_id}).status_code == 200
+    assert client.get("/metrics").json()["approved_allocations"] == 3
 
 
 def test_legacy_waiting_patient_admission_creates_encounter_and_history_and_rolls_back_on_error(client, db_session):
@@ -306,6 +323,7 @@ def test_legacy_waiting_patient_admission_creates_encounter_and_history_and_roll
         json={"patient_id": patient.patient_id, "bed_id": ward_bed.bed_id},
     )
     assert bad_resp.status_code == 400
+    assert client.get("/metrics").json()["approved_allocations"] == 0
     assert db_session.query(Encounter).filter_by(patient_id=patient.patient_id).count() == 0
     assert db_session.query(BedAssignment).count() == 0
 
@@ -316,6 +334,7 @@ def test_legacy_waiting_patient_admission_creates_encounter_and_history_and_roll
         json={"patient_id": patient.patient_id, "bed_id": icu_bed.bed_id},
     )
     assert good_resp.status_code == 200
+    assert client.get("/metrics").json()["approved_allocations"] == 1
     encounters = db_session.query(Encounter).filter_by(patient_id=patient.patient_id).all()
     assert len(encounters) == 1
     assert encounters[0].status == "ADMITTED"

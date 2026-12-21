@@ -2,6 +2,8 @@
 so every expected number can be checked by hand."""
 from datetime import datetime, timedelta
 
+import pytest
+
 from simulator.hospital.engine import SimulationEngine, BED_CLEANING_MINUTES
 from simulator.hospital.state import Bed, Equipment, HospitalState
 from simulator.metrics.audit import audit_violations
@@ -100,3 +102,50 @@ def test_rule_based_baseline_has_zero_violations_on_mixed_load():
     eng, col = run(state, pts, T0 + timedelta(hours=40))
     assert audit_violations(eng)["total"] == 0
     assert eng.admitted_count == len(pts)
+
+
+@pytest.mark.parametrize("acuity,allowed", [
+    (1, {"WARD"}), (2, {"WARD"}), (3, {"WARD", "STEP_DOWN"}),
+    (4, {"STEP_DOWN", "ICU"}), (5, {"ICU"}),
+])
+@pytest.mark.parametrize("tier", ["WARD", "STEP_DOWN", "ICU"])
+def test_admission_tiers(acuity, allowed, tier):
+    p = make_patient("P", 5, 1, T0, iso=True)
+    p.admission_time, p.admission_acuity, p.bed_id = T0, acuity, "B"
+    engine = SimulationEngine(make_state([("B", tier, True)]), [p])
+    assert audit_violations(engine)["total"] == int(tier not in allowed)
+
+
+def test_shared_ventilator_across_two_ineligible_beds():
+    state = make_state([("A", "ICU", True), ("B", "ICU", True)], vents=1)
+    patients = [make_patient(pid, 1, 1, T0, vent=True) for pid in ("A", "B")]
+    for p in patients:
+        p.bed_id, p.equipment_id = p.patient_id, "V0"
+        p.admission_time, p.discharge_time = T0, T0 + timedelta(hours=1)
+    assert audit_violations(SimulationEngine(state, patients)) == {
+        "acuity_tier": 2, "isolation": 0, "ventilator": 0, "double_booking": 1, "total": 3,
+    }
+
+
+def test_nested_active_stays_and_exact_handoff_on_both_resources():
+    state = make_state([("B", "WARD", False)], vents=1)
+    state.current_time = T0 + timedelta(hours=10)
+    state.equipment["V0"].type = "PUMP"
+    patients = [make_patient("waiting", 5, 1, T0, vent=True)]
+    for start, end in [(0, 8), (1, 2), (3, 4), (8, None), (9, None)]:
+        p = make_patient(str(start), 2, 1, T0, vent=True)
+        p.bed_id, p.equipment_id = "B", "V0"
+        p.admission_time = T0 + timedelta(hours=start)
+        p.discharge_time = T0 + timedelta(hours=end) if end else None
+        patients.append(p)
+    engine = SimulationEngine(state, patients)
+    assert audit_violations(engine) == {
+        "acuity_tier": 0, "isolation": 0, "ventilator": 5, "double_booking": 6, "total": 11,
+    }
+    # The second active stay starts exactly at this earlier measurement horizon.
+    horizon = T0 + timedelta(hours=9)
+    metrics = compute_metrics(engine, MetricsCollector(T0, horizon), as_of=horizon)
+    assert metrics["constraint_violations"]["double_booking"] == 4
+    for p in patients:
+        p.equipment_id = None
+    assert audit_violations(engine)["double_booking"] == 3

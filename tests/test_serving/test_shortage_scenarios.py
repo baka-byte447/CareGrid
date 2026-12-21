@@ -9,6 +9,7 @@ from rl.environment.hospital_env import CareGridHospitalEnv
 from simulator.hospital.loader import load_hospital_state
 from simulator.hospital.scenarios import SHORTAGE_SCENARIOS, apply_shortage
 from simulator.patients.patient import Patient
+from simulator.metrics.audit import audit_violations
 from datetime import datetime
 
 
@@ -43,15 +44,10 @@ def test_shortage_scenarios_cut_capacities():
     assert sum(e.status == "MAINTENANCE" for e in s.equipment.values() if e.type == "VENTILATOR") == vent_total // 2
 
 
-def test_isolation_overflow_behavior():
-    # Without overflow: acuity 2 isolation patient cannot take STEP_DOWN
-    env_strict = CareGridHospitalEnv(isolation_overflow=False)
-    env_strict.reset(seed=1)
-    # Fill all ward isolation beds
-    for b in env_strict.state.beds_by_type("WARD"):
-        if b.isolation_capable:
-            b.status = "OCCUPIED"
-
+@pytest.mark.parametrize("enabled,ward_free,eligible", [
+    (False, False, False), (True, True, False), (True, False, True),
+])
+def test_isolation_overflow_behavior(enabled, ward_free, eligible):
     p_iso = Patient(
         patient_id="P_ISO",
         age_group="ADULT",
@@ -62,21 +58,21 @@ def test_isolation_overflow_behavior():
         ventilator_required=False,
         arrival_time=datetime(2026, 1, 1, 8, 0, 0),
     )
-    env_strict._current_patient_id = "P_ISO"
-    env_strict._patients["P_ISO"] = p_iso
-    mask_strict = env_strict.valid_actions()
-    # STEP_DOWN (index 1) should be False
-    assert not mask_strict[1]
+    env = CareGridHospitalEnv(isolation_overflow=enabled)
+    env.reset(seed=1, options={"patients": [p_iso]})
+    for bed in env.state.beds_by_type("WARD"):
+        if bed.isolation_capable:
+            bed.status = "AVAILABLE" if ward_free else "OCCUPIED"
 
-    # With overflow: acuity 2 isolation patient CAN take STEP_DOWN when ward isolation is full
-    env_overflow = CareGridHospitalEnv(isolation_overflow=True)
-    env_overflow.reset(seed=1)
-    for b in env_overflow.state.beds_by_type("WARD"):
-        if b.isolation_capable:
-            b.status = "OCCUPIED"
-
-    env_overflow._current_patient_id = "P_ISO"
-    env_overflow._patients["P_ISO"] = p_iso
-    mask_overflow = env_overflow.valid_actions()
-    # STEP_DOWN (index 1) should now be True
-    assert mask_overflow[1]
+    patient = env.current_patient
+    assert bool(env.valid_actions()[1]) == eligible
+    env.step(1)
+    assert patient.acuity == 2
+    if eligible:
+        assert patient.admission_time is not None
+        assert patient.admission_acuity == 3
+        bed = env.state.beds[patient.bed_id]
+        assert bed.bed_type == "STEP_DOWN" and bed.isolation_capable
+        assert audit_violations(env.engine)["total"] == 0
+    else:
+        assert patient.admission_time is None

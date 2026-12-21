@@ -1,5 +1,6 @@
 import csv
 from datetime import datetime
+from pathlib import Path
 
 from backend.db.database import SessionLocal
 from backend.models.patient import Patient
@@ -9,7 +10,8 @@ from backend.models.equipment import Equipment
 from backend.models.encounter import Encounter
 
 
-DATA_DIR = "data/synthetic"
+DEMO_DIR = Path(__file__).resolve().parents[1] / "data" / "synthetic"
+DATA_DIR = DEMO_DIR
 
 
 def yes_no_to_bool(value):
@@ -70,12 +72,8 @@ def import_patients(db):
     return imported, encounters_created
 
 
-def import_beds(db):
-    """Import beds from CSV. OCCUPIED beds without a matching BedAssignment are
-    logged as warnings — they are legacy orphans and cannot be discharged via
-    the lifecycle API until a reconciliation script creates their Encounters."""
+def import_beds(db, *, demo=False):
     imported = 0
-    occupied_count = 0
     with open(f"{DATA_DIR}/beds.csv", newline="", encoding="utf-8") as file:
         reader = csv.DictReader(file)
 
@@ -84,19 +82,11 @@ def import_beds(db):
                 bed_id=row["bed_id"],
                 bed_type=row["bed_type"],
                 ward=row["ward"],
-                status=row["status"],
+                status="AVAILABLE" if demo and row["status"] == "OCCUPIED" else row["status"],
                 isolation_capable=yes_no_to_bool(row["isolation_capable"]),
             )
             db.add(bed)
             imported += 1
-            if row["status"] == "OCCUPIED":
-                occupied_count += 1
-
-    if occupied_count:
-        print(
-            f"[WARN] {occupied_count} OCCUPIED bed(s) imported without a BedAssignment row. "
-            "Run backend/reconcile_encounters.py to create lifecycle Encounters for them."
-        )
     return imported
 
 
@@ -120,7 +110,7 @@ def import_staff(db):
     return imported
 
 
-def import_equipment(db):
+def import_equipment(db, *, demo=False):
     imported = 0
     with open(f"{DATA_DIR}/equipment.csv", newline="", encoding="utf-8") as file:
         reader = csv.DictReader(file)
@@ -129,7 +119,7 @@ def import_equipment(db):
             equipment = Equipment(
                 equipment_id=row["equipment_id"],
                 type=row["type"],
-                status=row["status"],
+                status="AVAILABLE" if demo and row["status"] == "IN_USE" else row["status"],
                 location=row["location"],
             )
 
@@ -161,13 +151,15 @@ def main():
                 f"{', '.join(populated_tables)}. No CSV data was imported."
             )
 
+        # The bundled snapshot has no patient links for occupied resources.
+        demo = Path(DATA_DIR).resolve() == DEMO_DIR
         patient_count, encounter_count = import_patients(db)
         imported_counts = {
             "patients": patient_count,
             "encounters (WAITING)": encounter_count,
-            "beds": import_beds(db),
+            "beds": import_beds(db, demo=demo),
             "staff": import_staff(db),
-            "equipment": import_equipment(db),
+            "equipment": import_equipment(db, demo=demo),
         }
 
         db.commit()

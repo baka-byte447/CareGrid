@@ -1,34 +1,33 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, login } from './fixtures';
 
-test.describe('Error and Resilience States', () => {
-  test('handles network failure with informative error state and retry action', async ({ page }) => {
-    // Intercept /api/patients and force network failure
-    await page.route('**/api/patients', (route) => route.abort());
+test('queue recovers from a failed patients request on retry', async ({ page, password }) => {
+  await login(page, password);
+  const patients = '**/api/patients';
+  await page.route(patients, route => route.abort());
+  await page.goto('/queue');
+  const alert = page.getByRole('alert').filter({ hasText: 'Failed to load hospital data' });
+  await expect(alert).toBeVisible();
+  await page.unroute(patients);
+  const retry = page.waitForResponse(patients);
+  await alert.getByRole('button', { name: 'Retry Connection' }).click();
+  expect((await retry).ok()).toBeTruthy();
+  await expect(page.getByRole('row').filter({ hasText: 'TEST01' })).toBeVisible();
+  await expect(alert).toBeHidden();
+});
 
-    await page.goto('/queue');
+test('administrator can inspect users and open user creation', async ({ page, password }) => {
+  await login(page, password);
+  await page.goto('/admin');
+  await expect(page.getByRole('heading', { name: 'Hospital Administration' })).toBeVisible();
+  await expect(page.getByText('test_doctor', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Create User' }).click();
+  await expect(page.getByPlaceholder('Enter username')).toBeEditable();
+});
 
-    // Error state alert should be displayed
-    const alert = page.locator('[role="alert"]');
-    await expect(alert).toBeVisible();
-    await expect(page.locator('button:has-text("Retry Connection")')).toBeVisible();
-  });
-
-  test('admin portal explicitly communicates missing backend endpoints with disabled buttons', async ({ page }) => {
-    await page.goto('/admin');
-
-    await expect(page.locator('h1:has-text("Hospital Administration & Configuration")')).toBeVisible();
-    await expect(page.locator('text=Required Backend Administrative Endpoints')).toBeVisible();
-
-    // Configure buttons must be disabled
-    const configBtn = page.locator('button:has-text("Configure")').first();
-    await expect(configBtn).toBeDisabled();
-  });
-
-  test('login route respects VITE_AUTH_ENABLED flag', async ({ page }) => {
-    await page.goto('/login');
-
-    // With VITE_AUTH_ENABLED=false, displays open access clinical environment banner
-    await expect(page.locator('text=Open Access Clinical Environment')).toBeVisible();
-    await expect(page.locator('button:has-text("Enter Hospital Command Centre")')).toBeVisible();
-  });
+test('doctor is redirected away from administration', async ({ page, password }) => {
+  await login(page, password, 'doctor');
+  await page.goto('/admin');
+  await expect(page).toHaveURL(/\/command-centre$/);
+  await expect(page.getByRole('heading', { name: 'Hospital Command Centre' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Create User' })).toHaveCount(0);
 });

@@ -74,6 +74,6 @@ def compute_metrics(engine, collector: MetricsCollector, as_of=None) -> Dict:
         "bed_turnover_per_bed_per_day": round(discharged_in_window / total_beds / window_days, 4)
             if total_beds and window_days else 0.0,
         "peak_waiting_queue": collector.peak_waiting,
-        "constraint_violations": audit_violations(engine),
+        "constraint_violations": audit_violations(engine, as_of=as_of),
         "measurement_window_hours": round(window / 60, 1),
     }

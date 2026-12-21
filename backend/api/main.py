@@ -1500,7 +1500,7 @@ def get_metrics(
     # Successful allocation audit records
     approved_allocations = (
         db.query(AuditLog)
-        .filter(AuditLog.action.in_(("APPROVED", "ADMITTED")))
+        .filter(AuditLog.action == "ADMITTED")
         .count()
     )
 

@@ -56,9 +56,9 @@ export const AdmissionQueuePage: React.FC = () => {
   const [destinationBedId, setDestinationBedId] = useState('');
 
   // Intake form state
-  const [ageGroup, setAgeGroup] = useState('31-50');
+  const [ageGroup, setAgeGroup] = useState('36-50');
   const [acuity, setAcuity] = useState(3);
-  const [specialty, setSpecialty] = useState('General Medicine');
+  const [specialty, setSpecialty] = useState('General');
   const [isolationRequired, setIsolationRequired] = useState(false);
   const [ventilatorRequired, setVentilatorRequired] = useState(false);
 
@@ -561,11 +561,11 @@ export const AdmissionQueuePage: React.FC = () => {
               onChange={(e) => setAgeGroup(e.target.value)}
               className="w-full h-9 text-xs"
             >
-              <option value="0-17">0-17 (Pediatric)</option>
-              <option value="18-30">18-30 (Young Adult)</option>
-              <option value="31-50">31-50 (Adult)</option>
-              <option value="51-70">51-70 (Older Adult)</option>
-              <option value="71+">71+ (Geriatric)</option>
+              <option value="0-17">0-17 (Pediatric, manual review)</option>
+              <option value="18-35">18-35</option>
+              <option value="36-50">36-50</option>
+              <option value="51-65">51-65</option>
+              <option value="65+">Over 65</option>
             </Select>
           </div>
 
@@ -592,20 +592,23 @@ export const AdmissionQueuePage: React.FC = () => {
           </div>
 
           <div>
-            <label className="block font-semibold text-text-primary mb-1">
+            <label htmlFor="intake-specialty" className="block font-semibold text-text-primary mb-1">
               Clinical Specialty
             </label>
             <Select
+              id="intake-specialty"
               value={specialty}
               onChange={(e) => setSpecialty(e.target.value)}
               className="w-full h-9 text-xs"
             >
-              <option value="General Medicine">General Medicine</option>
+              <option value="General">General Medicine</option>
               <option value="Cardiology">Cardiology</option>
               <option value="Neurology">Neurology</option>
-              <option value="Respiratory">Respiratory</option>
-              <option value="Orthopedics">Orthopedics</option>
-              <option value="Emergency">Emergency</option>
+              <option value="Pulmonology">Pulmonology</option>
+              <option value="Trauma">Trauma</option>
+              <option value="Respiratory">Respiratory (manual review)</option>
+              <option value="Orthopedics">Orthopedics (manual review)</option>
+              <option value="Emergency">Emergency (manual review)</option>
             </Select>
           </div>
 

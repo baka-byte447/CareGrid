@@ -1,7 +1,7 @@
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
-from fastapi import Body, Depends, FastAPI, HTTPException, Response
+from fastapi import Query, Body, Depends, FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import and_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -51,7 +51,8 @@ from backend.models import (
     Staff,
     User,
 )
-from backend.services.hospital_state import build_hospital_state, to_simulator_patient
+from backend.services.hospital_state import build_hospital_state, clock_mode, naive_utc, to_simulator_patient
+from backend.services.eligibility import eligibility
 from backend.services.length_of_stay import admission_los_estimates
 from backend.services.patient_lifecycle import (
     LifecycleConflict,
@@ -92,6 +93,7 @@ from simulator.metrics.summary import compute_metrics
 
 from backend.auth.dependencies import require_permission, require_roles
 
+clock_mode()  # Validate dashboard settings before serving requests.
 app = FastAPI(
     title="CareGrid API",
     description="Backend API for the CareGrid healthcare resource allocation system",
@@ -259,8 +261,9 @@ def root():
     }
 
 
-@app.get("/patients", response_model=PatientsResponse)
+@app.get("/patients", response_model=PatientsResponse, response_model_exclude_unset=True)
 def get_patients(
+    include_eligibility: bool = False,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("patients:read")),
 ):
@@ -290,6 +293,7 @@ def get_patients(
         "patients": [
             {
                 "patient_id": patient.patient_id,
+                **({"eligibility": eligibility(patient.age_group, patient.specialty)} if include_eligibility else {}),
                 "age_group": patient.age_group,
                 "acuity": patient.acuity,
                 "specialty": patient.specialty,
@@ -310,7 +314,7 @@ def intake_patient(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("patients:intake")),
 ):
-    arrival_time = request.arrival_time or datetime.now(timezone.utc)
+    arrival_time = naive_utc(request.arrival_time or datetime.now(timezone.utc)).replace(tzinfo=timezone.utc)
     patient_id = request.patient_id or _generate_patient_id(db)
 
     try:
@@ -346,6 +350,7 @@ def intake_patient(
         encounter = create_encounter(
             db,
             patient.patient_id,
+            actor_id=current_user.id,
             acuity=request.acuity,
             specialty=request.specialty,
             isolation_required=request.isolation_required,
@@ -537,8 +542,9 @@ def transfer_encounter_endpoint(
     return _perform_transfer(db, encounter, current_user, request)
 
 
-@app.get("/beds", response_model=BedsResponse)
+@app.get("/beds", response_model=BedsResponse, response_model_exclude_unset=True)
 def get_beds(
+    include_eligibility: bool = False,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("beds:read")),
 ):
@@ -574,10 +580,12 @@ def get_beds(
                 "ward": bed.ward,
                 "status": bed.status,
                 "isolation_capable": bed.isolation_capable,
+                **({"eligibility": eligibility(age_group, encounter.specialty)}
+                   if include_eligibility and encounter else {}),
                 "patient_id": encounter.patient_id if encounter is not None else None,
                 "predicted_los": estimates.get(encounter.encounter_id) if encounter is not None else None,
             }
-            for bed, encounter, _ in beds
+            for bed, encounter, age_group in beds
         ]
     }
 
@@ -602,7 +610,7 @@ def create_bed(
         )
         db.add(bed)
         db.flush()
-        db.add(AuditLog(patient_id=None, bed_id=bed.bed_id, action="BED_CREATED", algorithm="api"))
+        db.add(AuditLog(patient_id=None, bed_id=bed.bed_id, action="BED_CREATED", algorithm="api", actor_id=current_user.id, source="api"))
         db.commit()
         db.refresh(bed)
     except HTTPException:
@@ -649,6 +657,8 @@ def complete_bed_cleaning_endpoint(
 ):
     try:
         bed = complete_bed_cleaning(db, bed_id)
+        db.add(AuditLog(bed_id=bed_id, action="BED_CLEANING_COMPLETED", algorithm="api",
+                        actor_id=current_user.id, source="api"))
         db.commit()
         db.refresh(bed)
     except LifecycleError as exc:
@@ -789,6 +799,7 @@ def release_equipment_endpoint(
             db,
             encounter.encounter_id,
             equipment_id,
+            actor_id=current_user.id,
             release_reason=request.release_reason,
         )
         db.commit()
@@ -854,6 +865,15 @@ def recommend_allocation(
     # 4. Handle requested algorithm
     algo = getattr(request, "algorithm", "rule_based") or "rule_based"
     if algo == "dqn_safe":
+        scope = eligibility(patient.age_group, patient.specialty)
+        if scope["dqn"]:
+            waiting = db.query(Encounter.specialty).filter_by(patient_id=patient.patient_id, status="WAITING")
+            for (specialty,) in waiting:
+                scope = eligibility(patient.age_group, specialty)
+                if not scope["dqn"]:
+                    break
+        if not scope["dqn"]:
+            raise HTTPException(422, {"code": "manual_review_required", "eligibility": scope})
         service = get_allocation_service()
         all_waiting = db.query(Patient).filter(Patient.current_status == "WAITING").all()
         patients_by_id = {p.patient_id: to_simulator_patient(p) for p in all_waiting}
@@ -1022,7 +1042,8 @@ def reject_allocation(
         db.add(AuditLog(
             patient_id=patient.patient_id,
             bed_id=recommendation.recommended_bed_id,
-            action="REJECTED",
+            action="REJECTED", actor_id=current_user.id, encounter_id=recommendation.encounter_id,
+            source="api", recommendation_id=recommendation.recommendation_id, reason=request.reason,
             algorithm="operator_override",
             timestamp=now,
         ))
@@ -1094,7 +1115,7 @@ def approve_allocation(
                     .first()
                 )
                 if encounter is None:
-                    encounter = create_encounter(db, patient.patient_id)
+                    encounter = create_encounter(db, patient.patient_id, actor_id=current_user.id, source="legacy")
 
             recommendation = AllocationRecommendation(
                 patient_id=patient.patient_id,
@@ -1202,6 +1223,12 @@ def approve_allocation(
         if patient.current_status.upper() != "WAITING":
             raise HTTPException(status_code=409, detail="Patient is not waiting for allocation")
 
+        if recommendation.algorithm in ("dqn_safe", "rule_based_fallback") and not (
+            eligibility(patient.age_group, encounter.specialty)["dqn"]
+            and eligibility(patient.age_group, patient.specialty)["dqn"]
+        ):
+            raise HTTPException(409, "DQN input no longer supported. Manual review required.")
+
         if recommendation.algorithm == "dqn_safe":
             if (
                 recommendation.proposed_action is None
@@ -1271,6 +1298,8 @@ def approve_allocation(
             actor_id=current_user.id,
             equipment_id=request.equipment_id if legacy_operator_override else None,
             algorithm=recommendation.algorithm,
+            source="legacy" if legacy_operator_override else "api",
+            recommendation_id=recommendation.recommendation_id, reason=recommendation.reason,
             los_estimate_days=recommendation.los_estimate_days,
         )
         claimed = db.execute(
@@ -1298,7 +1327,9 @@ def approve_allocation(
         db.add(AuditLog(
             patient_id=admitted_encounter.patient_id,
             bed_id=recommendation.recommended_bed_id,
-            action="APPROVED",
+            action="APPROVED", actor_id=current_user.id, encounter_id=admitted_encounter.encounter_id,
+            source="legacy" if legacy_operator_override else "api",
+            recommendation_id=recommendation.recommendation_id, reason=recommendation.reason,
             algorithm=recommendation.algorithm,
             timestamp=now,
         ))
@@ -1545,3 +1576,32 @@ def get_audit_logs(
             for record in records
         ]
     }
+
+
+@app.get("/audit/events")
+def audit_events(
+    limit: int = Query(50, ge=1, le=100), cursor: str | None = Query(None, max_length=64),
+    db: Session = Depends(get_db), user: User = Depends(require_permission("audit:read")),
+):
+    query = db.query(AuditLog)
+    if cursor is not None:
+        try:
+            raw, key = cursor.split("|")
+            stamp, event_id = datetime.fromisoformat(raw), int(key)
+            if stamp.isoformat() != raw or str(event_id) != key or not 0 < event_id <= 2147483647:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(422, "Invalid audit cursor")
+        query = query.filter((AuditLog.timestamp < stamp) |
+                             ((AuditLog.timestamp == stamp) & (AuditLog.id < event_id)))
+    rows = query.order_by(AuditLog.timestamp.desc(), AuditLog.id.desc()).limit(limit + 1).all()
+    next_cursor = None
+    if len(rows) > limit:
+        rows.pop()
+        next_cursor = f"{rows[-1].timestamp.isoformat()}|{rows[-1].id}"
+    return {"audit": [{
+        "id": row.id, "timestamp": row.timestamp.isoformat(), "action": row.action,
+        "patient_id": row.patient_id, "bed_id": row.bed_id, "algorithm": row.algorithm,
+        "encounter_id": row.encounter_id, "actor_id": row.actor_id, "source": row.source,
+        "recommendation_id": row.recommendation_id, "reason": row.reason,
+    } for row in rows], "next_cursor": next_cursor}

@@ -323,6 +323,12 @@ export const RecommendationDrawer: React.FC<RecommendationDrawerProps> = ({
       }
     >
       <div className="space-y-5 text-text-primary text-xs">
+        {patient.eligibility?.dqn === false && (
+          <p role="status" className="p-3 text-amber-700">
+            Manual review required. DQN and fitted LOS are unsupported for this
+            {patient.eligibility.reason === 'unsupported_age_group' ? ' age group' : ' specialty'}.
+          </p>
+        )}
         {/* Patient Summary Card */}
         <div className="p-4 rounded-xl border border-border-light bg-bg-surface-hover/60 space-y-3">
           <div className="flex items-center justify-between border-b border-border-light pb-2">
@@ -385,7 +391,7 @@ export const RecommendationDrawer: React.FC<RecommendationDrawerProps> = ({
             </button>
             <button
               type="button"
-              disabled={isDecisionPending}
+              disabled={isDecisionPending || patient.eligibility?.dqn === false}
               onClick={() => {
                 if (algorithm !== 'dqn_safe') {
                   setAlgorithm('dqn_safe');
@@ -415,7 +421,7 @@ export const RecommendationDrawer: React.FC<RecommendationDrawerProps> = ({
             className="sr-only"
           >
             <option value="rule_based">Rule-Based</option>
-            <option value="dqn_safe">DQN Safe</option>
+            <option value="dqn_safe" disabled={patient.eligibility?.dqn === false}>DQN Safe</option>
           </select>
         </div>
 

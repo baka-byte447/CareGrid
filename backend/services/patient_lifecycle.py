@@ -15,6 +15,8 @@ from typing import Iterable
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from backend.models.clinical import TransferRequestRecord
+from backend.services.eligibility import eligibility
 from backend.services.length_of_stay import admission_los_estimates
 
 from backend.models import (
@@ -64,8 +66,11 @@ def _record(
     action: str,
     bed_id: str | None = None,
     algorithm: str = "lifecycle",
+    *, actor_id=None, source="api", recommendation_id=None, reason=None,
 ) -> None:
     db.add(AuditLog(
+        encounter_id=encounter.encounter_id, actor_id=_actor_id(actor_id), source=source,
+        recommendation_id=recommendation_id, reason=reason,
         patient_id=encounter.patient_id,
         bed_id=bed_id,
         action=action,
@@ -198,6 +203,7 @@ def create_encounter(
     db: Session,
     patient_id: str,
     *,
+    actor_id=None, source="api",
     acuity: int | None = None,
     specialty: str | None = None,
     predicted_los: float | None = None,
@@ -244,7 +250,7 @@ def create_encounter(
     )
     patient.current_status = "WAITING"
     db.add(encounter)
-    _record(db, encounter, "ENCOUNTER_CREATED")
+    _record(db, encounter, "ENCOUNTER_CREATED", actor_id=actor_id, source=source)
     _flush(db)
     return encounter
 
@@ -257,6 +263,7 @@ def approve_encounter(
     actor_id: int | object | None = None,
     equipment_id: str | None = None,
     algorithm: str = "lifecycle",
+    source="api", recommendation_id=None, reason=None,
     los_estimate_days: float | None = None,
 ) -> Encounter:
     """Admit a waiting Encounter and atomically assign its bed/equipment."""
@@ -313,25 +320,46 @@ def approve_encounter(
         ))
     encounter.status = "ADMITTED"
     encounter.admitted_at = now
-    if los_estimate_days is None:
+    if not eligibility(patient.age_group, encounter.specialty)["los"]:
+        los_estimate_days = None
+    elif los_estimate_days is None:
         los_estimate_days = admission_los_estimates([(encounter, patient.age_group)]).get(encounter_id)
     encounter.los_estimate_days = los_estimate_days
     patient.current_status = "ADMITTED"
-    _record(db, encounter, "ADMITTED", bed.bed_id, algorithm=algorithm)
+    _record(db, encounter, "ADMITTED", bed.bed_id, algorithm=algorithm, actor_id=actor_id, source=source, recommendation_id=recommendation_id, reason=reason)
     _flush(db)
     return encounter
 
 
-def close_waiting_encounter(db: Session, encounter_id: int, finished_at: datetime | None) -> Encounter:
+def close_waiting_encounter(db: Session, encounter_id: int, finished_at: datetime | None, *, actor_id=None, source="api") -> Encounter:
     """Close an externally finished encounter that never had a local bed assignment."""
     patient, encounter = _lock_patient_then_encounter(db, encounter_id)
     if encounter.status != "WAITING":
         raise LifecycleConflict("Expected a waiting encounter")
     encounter.status = patient.current_status = "DISCHARGED"
     encounter.discharged_at = finished_at or _now()
-    _record(db, encounter, "DISCHARGED")
+    _record(db, encounter, "DISCHARGED", actor_id=actor_id, source=source)
     _flush(db)
     return encounter
+
+
+def active_request(db, encounter_id):
+    return db.scalar(select(TransferRequestRecord).where(
+        TransferRequestRecord.encounter_id == encounter_id, TransferRequestRecord.closed_at.is_(None)
+    ).with_for_update().execution_options(populate_existing=True))
+
+
+def resolve_request(db, encounter, actor, source, resolution, reason):
+    request = active_request(db, encounter.encounter_id)
+    if request is None:
+        return
+    request.status = "CLOSED"
+    request.closed_at = _now()
+    request.closed_by = actor
+    request.reason = reason
+    request.resolution = resolution
+    _record(db, encounter, "ICU_REQUEST_CLOSED", actor_id=actor, source=source,
+            reason=f"{resolution}: {reason}")
 
 
 def discharge_encounter(
@@ -339,6 +367,7 @@ def discharge_encounter(
     encounter_id: int,
     *,
     actor_id: int | object | None = None,
+    source="api",
     release_reason: str = "discharge",
 ) -> Encounter:
     """Discharge and release assignment-tracked resources; bed enters CLEANING."""
@@ -374,18 +403,14 @@ def discharge_encounter(
     # Discharged patients leave the waiting queue; only a new admission
     # (create_encounter) can place the patient back in WAITING.
     patient.current_status = "DISCHARGED"
-    _record(db, encounter, "DISCHARGED", bed.bed_id)
+    resolve_request(db, encounter, actor, source, "DISCHARGE", release_reason)
+    _record(db, encounter, "DISCHARGED", bed.bed_id, actor_id=actor_id, source=source, reason=release_reason)
     _flush(db)
     return encounter
 
 
 def complete_bed_cleaning(db: Session, bed_id: str) -> Bed:
-    """Mark cleaning complete.
-
-    No AuditLog row is written because that schema requires a patient_id for
-    every event. Bed-scoped audit events need a future nullable patient_id or a
-    separate bed-event record; this service does not invent patient ownership.
-    """
+    """Mark cleaning complete without inferring a patient."""
     bed = _lock_beds(db, [bed_id])[bed_id]
     if bed.status.upper() != "CLEANING":
         raise LifecycleConflict("Bed is not in cleaning status")
@@ -407,6 +432,7 @@ def transfer_encounter(
     destination_bed_id: str,
     *,
     actor_id: int | object | None = None,
+    source="api",
     release_reason: str = "transfer",
 ) -> Encounter:
     """Transfer an admitted Encounter, preserving both bed assignment rows."""
@@ -437,7 +463,9 @@ def transfer_encounter(
         assigned_at=now,
         assigned_by=actor,
     ))
-    _record(db, encounter, "TRANSFERRED", destination.bed_id)
+    if destination.bed_type == "ICU":
+        resolve_request(db, encounter, actor, source, "ICU_TRANSFER", release_reason)
+    _record(db, encounter, "TRANSFERRED", destination.bed_id, actor_id=actor_id, source=source, reason=release_reason)
     _flush(db)
     return encounter
 
@@ -474,7 +502,7 @@ def assign_equipment(
     )
     item.status = "IN_USE"
     db.add(assignment)
-    _record(db, encounter, "EQUIPMENT_ASSIGNED")
+    _record(db, encounter, "EQUIPMENT_ASSIGNED", actor_id=actor_id)
     _flush(db)
     return assignment
 
@@ -484,6 +512,7 @@ def release_equipment(
     encounter_id: int,
     equipment_id: str,
     *,
+    actor_id=None,
     release_reason: str = "released",
 ) -> EquipmentAssignment:
     """Release only an item with a matching active assignment record."""
@@ -505,7 +534,7 @@ def release_equipment(
     assignment.released_at = _now()
     assignment.release_reason = release_reason
     item.status = "AVAILABLE"
-    _record(db, encounter, "EQUIPMENT_RELEASED")
+    _record(db, encounter, "EQUIPMENT_RELEASED", actor_id=actor_id, reason=release_reason)
     _flush(db)
     return assignment
 

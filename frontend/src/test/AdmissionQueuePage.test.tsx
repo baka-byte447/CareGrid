@@ -22,8 +22,9 @@ it('registers a waiting patient without asking for or sending an LOS', async () 
     return Response.json({ ...patient, encounter_id: 12, encounter_status: 'WAITING' }, { status: 201 });
   });
   vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
-    if (url.endsWith('/patients')) return Response.json({ patients });
+    if (url.endsWith('/patients?include_eligibility=true')) return Response.json({ patients });
     if (url.endsWith('/beds')) return Response.json({ beds: [] });
+    if (url.endsWith('/clinical/requests')) return Response.json([]);
     if (url.endsWith('/clinical/activity')) return Response.json({ telemetry: [], fhir_encounters: [] });
     if (url.endsWith('/patients/intake') && init.method === 'POST') {
       return intake(JSON.parse(String(init.body)));
@@ -56,5 +57,6 @@ it('registers a waiting patient without asking for or sending an LOS', async () 
   const row = await screen.findByRole('row', { name: /P1011/ });
   expect(within(row).getByText('—')).toBeTruthy();
   expect(intake).toHaveBeenCalledTimes(1);
+  expect(intake.mock.calls[0]![0]).toMatchObject({ age_group: '36-50', specialty: 'General' });
   expect(intake.mock.calls[0]![0]).not.toHaveProperty('predicted_los');
 });

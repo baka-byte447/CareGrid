@@ -531,3 +531,47 @@ def test_downgrade_preserves_pre_existing_users_table_and_data(temp_alembic_db):
         assert rows[1]["username"] == "pre_existing_doctor"
 
     engine.dispose()
+
+
+def test_clinical_history_previous_head_roundtrip(temp_alembic_db):
+    from sqlalchemy.orm import Session
+    from backend.models import (AllocationRecommendation, AuditLog, Encounter, Patient,
+                                TelemetryRecord, TransferRequestRecord)
+
+    cfg, url = temp_alembic_db
+    previous = "b8a1e4d620f3"
+    command.upgrade(cfg, previous)
+    engine = create_engine(url)
+    try:
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        common = dict(patient_id="REPEAT", acuity=2, specialty="General", predicted_los=2,
+                      isolation_required=False, ventilator_required=False, arrival_time=now)
+        with Session(engine) as db, db.begin():
+            db.add(Patient(**common, age_group="36-50", current_status="WAITING"))
+            db.flush()
+            db.add_all([Encounter(**common, status="DISCHARGED", encounter_id=1),
+                        Encounter(**common, status="WAITING", encounter_id=2)])
+            db.flush()
+            db.add(AllocationRecommendation(patient_id="REPEAT", encounter_id=2, algorithm="rule_based",
+                                            status="NO_SUITABLE_BED", reason="Waiting"))
+            db.add(TelemetryRecord(encounter_id=1, observations={}, score=9, risk="HIGH",
+                                   transfer_requested=True))
+            db.execute(text("INSERT INTO audit_logs (action, algorithm, timestamp) "
+                            "VALUES ('BED_CREATED', 'api', :now)"), {"now": now})
+        for attempt in range(2):
+            command.upgrade(cfg, "head")
+            with Session(engine) as db:
+                event = db.query(AuditLog).one()
+                assert event.action == "BED_CREATED"
+                assert all(getattr(event, key) is None for key in (
+                    "patient_id", "bed_id", "encounter_id", "actor_id", "recommendation_id", "source", "reason"))
+                assert db.query(Encounter).count() == 2
+                assert db.query(AllocationRecommendation).one().encounter_id == 2
+                assert db.query(TelemetryRecord).one().transfer_requested
+                assert db.query(TransferRequestRecord).count() == 0
+                assert not db.execute(text("PRAGMA foreign_key_check")).all()
+            if attempt == 0:
+                command.downgrade(cfg, previous)
+                assert "icu_transfer_requests" not in inspect(engine).get_table_names()
+    finally:
+        engine.dispose()

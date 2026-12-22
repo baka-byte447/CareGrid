@@ -22,13 +22,13 @@ function algorithmLabel(algorithm: string): string {
 }
 
 export const AuditLogPage: React.FC = () => {
-  const { data, isLoading, error, refetch } = useAuditLog();
+  const { data, isLoading, error, refetch, fetchNextPage, hasNextPage, isFetchingNextPage } = useAuditLog();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [actionFilter, setActionFilter] = useState('ALL');
   const [algoFilter, setAlgoFilter] = useState('ALL');
 
-  const auditEntries: AuditEntry[] = useMemo(() => data || [], [data]);
+  const auditEntries: AuditEntry[] = useMemo(() => data?.pages.flatMap(page => page.audit) ?? [], [data]);
 
   // Extract governing policies for filter dropdown (exclude internal lifecycle/override tags)
   const algorithms = useMemo(() => {
@@ -69,14 +69,16 @@ export const AuditLogPage: React.FC = () => {
   const handleExportCSV = () => {
     if (filteredEntries.length === 0) return;
 
-    const headers = ['Timestamp (UTC)', 'Patient ID', 'Bed ID', 'Action', 'Algorithm'];
+    const headers = ['Timestamp (UTC)', 'Patient ID', 'Bed ID', 'Action', 'Algorithm',
+      'Event', 'Encounter', 'Actor', 'Source', 'Recommendation', 'Reason'];
+    const quote = (value: unknown) => {
+      const text = String(value ?? '').replace(/"/g, '""');
+      return '"' + (/^\s*[=+@-]/.test(text) ? "'" : '') + text + '"';
+    };
     const rows = filteredEntries.map((e: AuditEntry) => [
-      `"${e.timestamp}"`,
-      `"${e.patient_id ?? ''}"`,
-      `"${e.bed_id ?? 'N/A'}"`,
-      `"${e.action}"`,
-      `"${e.algorithm}"`,
-    ]);
+      e.timestamp, e.patient_id, e.bed_id, e.action, e.algorithm,
+      e.id, e.encounter_id, e.actor_id, e.source, e.recommendation_id, e.reason,
+    ].map(quote));
 
     const csvContent = [headers.join(','), ...rows.map((r: string[]) => r.join(','))].join('\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -87,6 +89,7 @@ export const AuditLogPage: React.FC = () => {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   if (isLoading && !data) {
@@ -150,9 +153,14 @@ export const AuditLogPage: React.FC = () => {
           </span>
         </div>
         <span className="text-[11px] text-text-muted">
-          Showing latest {auditEntries.length} entries (GET /audit limit: 100)
+          Search and CSV cover loaded entries only ({auditEntries.length})
         </span>
       </div>
+
+      {error && data && <ErrorState error={error} onRetry={() => refetch()} />}
+      {hasNextPage && <Button disabled={isFetchingNextPage} onClick={() => void fetchNextPage()}>
+        {isFetchingNextPage ? 'Loading...' : 'Load older events'}
+      </Button>}
 
       {/* Filter and Search Bar */}
       <div className="flex flex-col sm:flex-row items-center justify-between gap-3 p-4 bg-bg-surface backdrop-blur-sm border border-border-light rounded-2xl shadow-card text-xs">
@@ -216,12 +224,13 @@ export const AuditLogPage: React.FC = () => {
                   <th className="p-3.5">Action Event</th>
                   <th className="p-3.5">Patient ID</th>
                   <th className="p-3.5">Allocated Bed</th>
+                  <th className="p-3.5">Decision history</th>
                   <th className="p-3.5 text-right">Governing Policy</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border-light/60">
                 {filteredEntries.map((entry, idx) => (
-                  <tr key={`${entry.patient_id}-${entry.bed_id}-${entry.timestamp}-${idx}`} className="hover:bg-bg-surface-hover/70">
+                  <tr key={entry.id ?? `${entry.patient_id}-${entry.bed_id}-${entry.timestamp}-${idx}`} className="hover:bg-bg-surface-hover/70">
                     <td className="p-3.5 font-mono text-text-muted whitespace-nowrap">
                       {formatServerTimestamp(entry.timestamp)}
                     </td>
@@ -236,6 +245,11 @@ export const AuditLogPage: React.FC = () => {
                     </td>
                     <td className="p-3.5 font-mono font-semibold text-text-primary">
                       {entry.bed_id}
+                    </td>
+                    <td className="p-3.5">
+                      Event {entry.id} / Visit {entry.encounter_id ?? 'unknown'} / Actor {entry.actor_id ?? 'unknown'}
+                      <div>{entry.source ?? 'Unknown source'} {entry.recommendation_id && `/ Recommendation #${entry.recommendation_id}`}</div>
+                      {entry.reason && <p>{entry.reason}</p>}
                     </td>
                     <td className="p-3.5 text-right">
                       <span className="inline-flex items-center gap-1 text-[11px] font-mono text-text-secondary bg-bg-page px-2 py-0.5 rounded border border-border-light">

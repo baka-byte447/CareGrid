@@ -9,7 +9,12 @@
 import { z } from 'zod'
 
 // ─── Patient ────────────────────────────────────────────────────────────────
+const EligibilitySchema = z.object({
+  los: z.boolean(), dqn: z.boolean(), adult_telemetry: z.boolean(), reason: z.string().nullable(),
+})
+
 export const PatientSchema = z.object({
+  eligibility: EligibilitySchema.optional(),
   patient_id: z.string(),
   age_group: z.string(),
   acuity: z.number().int().min(1).max(5),
@@ -28,6 +33,7 @@ export const PatientsResponseSchema = z.object({
 
 // ─── Bed ────────────────────────────────────────────────────────────────────
 export const BedSchema = z.object({
+  eligibility: EligibilitySchema.optional(),
   bed_id: z.string(),
   bed_type: z.enum(['ICU', 'STEP_DOWN', 'WARD']),
   ward: z.string(),
@@ -98,6 +104,12 @@ export const MetricsResponseSchema = z.object({
 
 // ─── Audit Log ──────────────────────────────────────────────────────────────
 export const AuditEntrySchema = z.object({
+  id: z.number().int().optional(),
+  encounter_id: z.number().int().nullish(),
+  actor_id: z.number().int().nullish(),
+  recommendation_id: z.number().int().nullish(),
+  source: z.string().nullish(),
+  reason: z.string().nullish(),
   patient_id: z.string().nullable(),
   bed_id: z.string().nullable(),
   action: z.string(),
@@ -108,6 +120,7 @@ export const AuditEntrySchema = z.object({
 
 export const AuditResponseSchema = z.object({
   audit: z.array(AuditEntrySchema),
+  next_cursor: z.string().nullish(),
 })
 
 // ─── Allocation Recommend ────────────────────────────────────────────────────
@@ -374,3 +387,10 @@ export type BedCleaningResponse = z.infer<typeof BedCleaningResponseSchema>
 export type EquipmentAssignRequest = z.infer<typeof EquipmentAssignRequestSchema>
 export type EquipmentReleaseRequest = z.infer<typeof EquipmentReleaseRequestSchema>
 export type EquipmentAssignmentResponse = z.infer<typeof EquipmentAssignmentResponseSchema>
+
+
+export const ReviewListSchema = z.array(z.object({
+  id: z.number().int(), encounter_id: z.number().int(), patient_id: z.string(),
+  observation_id: z.number().int(), requested_at: z.string(), requested_by: z.number().int(),
+  status: z.enum(['OPEN', 'ACKNOWLEDGED']),
+}))

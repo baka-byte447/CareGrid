@@ -8,6 +8,8 @@ An acuity-4 patient can use either ICU or step-down. If the team assigns the las
 
 [Panel walkthrough](#panel-walkthrough) · [Evaluation results](#evaluation-results) · [Run locally](#run-locally) · [Technical guide](docs/ml_rl_master_guide.md)
 
+See the [clinical workflow guide](docs/clinical_workflows.md) for FHIR permissions, audit history, ICU reviews, dashboard time, model eligibility, migrations and isolated tests.
+
 ## Panel walkthrough
 
 The seeded demo contains **1,000 synthetic patients, 100 beds, 45 staff records and 80 equipment records**. Sign in as the local administrator to present all four screens.

@@ -72,6 +72,9 @@ test('approval persists one admission and both matching audit events', async ({ 
     const event = page.getByRole('row').filter({ hasText: action });
     await expect(event).toContainText('TEST01');
     await expect(event).toContainText('ICU01');
+    await expect(event).toContainText('Visit 1');
+    await expect(event).toContainText('Actor 1');
+    await expect(event).toContainText('Recommendation #' + id);
   }
 });
 

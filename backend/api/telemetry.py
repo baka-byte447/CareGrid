@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -7,7 +8,11 @@ from sqlalchemy.orm import Session
 
 from backend.auth.dependencies import require_permission
 from backend.db.database import get_db
-from backend.models import AuditLog, Bed, BedAssignment, Encounter, Patient, TelemetryRecord
+from backend.models import Bed, BedAssignment, Encounter, Patient, TelemetryRecord, TransferRequestRecord
+from backend.services.eligibility import eligibility
+from backend.services.patient_lifecycle import (
+    LifecycleError, _lock_patient_then_encounter, _record, active_request, resolve_request,
+)
 from simulator.hospital.deterioration import classic_sofa, news2
 
 router = APIRouter()
@@ -54,7 +59,7 @@ def record_telemetry(patient_id: str, request: TelemetryRecordRequest,
     patient = db.get(Patient, patient_id, with_for_update=True)
     if patient is None:
         raise HTTPException(404, "Patient not found")
-    if patient.age_group == "0-17":
+    if not eligibility(patient.age_group, patient.specialty)["adult_telemetry"]:
         raise HTTPException(422, "This intake profile requires an adult patient for NEWS2")
     encounter = db.scalar(select(Encounter).where(Encounter.patient_id == patient_id,
                           Encounter.status == "ADMITTED").with_for_update())
@@ -73,13 +78,19 @@ def record_telemetry(patient_id: str, request: TelemetryRecordRequest,
         observations["classic_sofa"] = {"inputs": inputs, **sofa}
     encounter.clinical_risk = risk
     transfer = score >= 7 and bed.bed_type in ("WARD", "STEP_DOWN")
+    record = TelemetryRecord(encounter_id=encounter.encounter_id, observations=observations,
+                             score=score, risk=risk, transfer_requested=transfer)
+    db.add(record)
+    db.flush()
     if score >= 7:
         patient.acuity = encounter.acuity = 5
-        db.add(AuditLog(patient_id=patient_id, bed_id=bed.bed_id, action="NEWS2_EMERGENCY", algorithm="news2"))
-    if transfer:
-        db.add(AuditLog(patient_id=patient_id, bed_id=bed.bed_id, action="ICU_TRANSFER_REQUEST", algorithm="news2"))
-    db.add(TelemetryRecord(encounter_id=encounter.encounter_id, observations=observations,
-                           score=score, risk=risk, transfer_requested=transfer))
+    action = "NEWS2_EMERGENCY" if score >= 7 else "TELEMETRY_RECORDED"
+    _record(db, encounter, action, bed.bed_id, "news2", actor_id=user.id, source="telemetry")
+    if transfer and active_request(db, encounter.encounter_id) is None:
+        db.add(TransferRequestRecord(encounter_id=encounter.encounter_id, observation_id=record.id,
+                                     requested_by=user.id))
+        _record(db, encounter, "ICU_TRANSFER_REQUEST", bed.bed_id, "news2",
+                actor_id=user.id, source="telemetry")
     db.commit()
     return {"encounter_id": encounter.encounter_id, "news2": score, "risk": risk, "transfer_requested": transfer, "classic_sofa": sofa}
 
@@ -97,3 +108,51 @@ def clinical_activity(db: Session = Depends(get_db), user=Depends(require_permis
         "fhir_encounters": db.scalars(select(FhirResource.reference).where(
             FhirResource.reference.like("Encounter/%")).order_by(FhirResource.reference).limit(20)).all(),
     }
+
+
+@router.get("/clinical/requests")
+def requests(history: bool = False, db: Session = Depends(get_db),
+             user=Depends(require_permission("patients:read"))):
+    query = select(TransferRequestRecord, Encounter.patient_id).join(Encounter)
+    if not history:
+        query = query.where(TransferRequestRecord.closed_at.is_(None))
+    return [{"patient_id": patient_id, **{field.name: getattr(row, field.name)
+                                        for field in TransferRequestRecord.__table__.columns}}
+            for row, patient_id in db.execute(query.order_by(TransferRequestRecord.id.desc()))]
+
+
+class Review(BaseModel):
+    action: Literal["acknowledge", "close"]
+    reason: str | None = Field(None, max_length=500)
+
+
+@router.post("/encounters/{encounter_id}/requests/{request_id}")
+def review(encounter_id: int, request_id: int, body: Review, db: Session = Depends(get_db),
+           user=Depends(require_permission("patients:transfer"))):
+    try:
+        _, encounter = _lock_patient_then_encounter(db, encounter_id)
+        row = active_request(db, encounter_id)
+        if row is None or row.id != request_id or encounter.status != "ADMITTED":
+            raise HTTPException(409, "Request is no longer active for this encounter")
+        if body.action == "acknowledge":
+            if row.status != "OPEN":
+                raise HTTPException(409, "Request already acknowledged")
+            row.status = "ACKNOWLEDGED"
+            row.acknowledged_at = datetime.now(timezone.utc)
+            row.acknowledged_by = user.id
+            _record(db, encounter, "ICU_REQUEST_ACKNOWLEDGED", actor_id=user.id)
+        else:
+            if row.status != "ACKNOWLEDGED":
+                raise HTTPException(409, "Acknowledge the request before closing")
+            reason = (body.reason or "").strip()
+            if not reason:
+                raise HTTPException(422, "A closure reason is required")
+            resolve_request(db, encounter, user.id, "api", "MANUAL", reason)
+        db.commit()
+        return {"id": row.id, "status": row.status}
+    except LifecycleError as exc:
+        db.rollback()
+        raise HTTPException(409, str(exc)) from exc
+    except HTTPException:
+        db.rollback()
+        raise

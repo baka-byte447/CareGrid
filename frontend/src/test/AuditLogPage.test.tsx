@@ -85,3 +85,20 @@ describe('AuditLogPage algorithm filter', () => {
     });
   });
 });
+
+
+it('loads older events with the returned cursor and keeps the first page visible', async () => {
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const fetchPage = vi.fn()
+    .mockResolvedValueOnce(Response.json({ audit: [{ ...dqnAudit, id: 2 }], next_cursor: 'stamp|2' }))
+    .mockResolvedValueOnce(Response.json({ audit: [{ ...ruleBasedAudit, id: 1, encounter_id: 7,
+      actor_id: 3, source: 'api', reason: 'Reviewed' }], next_cursor: null }));
+  globalThis.fetch = fetchPage;
+  render(<QueryClientProvider client={cache}><AuditLogPage /></QueryClientProvider>);
+  fireEvent.click(await screen.findByRole('button', { name: 'Load older events' }));
+  expect(await screen.findByText('Reviewed')).toBeTruthy();
+  expect(screen.getByText('PAT-DQN')).toBeTruthy();
+  expect(screen.getByText(/Visit 7 .* Actor 3/)).toBeTruthy();
+  expect(fetchPage.mock.calls[1]![0]).toContain('/audit/events?cursor=stamp%7C2');
+  expect(screen.queryByRole('button', { name: 'Load older events' })).toBeNull();
+});

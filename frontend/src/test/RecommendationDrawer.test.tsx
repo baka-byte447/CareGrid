@@ -48,7 +48,7 @@ function dqnRecommendation() {
   };
 }
 
-function renderDrawer() {
+function renderDrawer(patient = mockPatients[0]!) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -56,7 +56,7 @@ function renderDrawer() {
     <QueryClientProvider client={queryClient}>
       <ToastProvider>
         <RecommendationDrawer
-          patient={mockPatients[0]!}
+          patient={patient}
           isOpen
           onClose={vi.fn()}
         />
@@ -545,4 +545,13 @@ it('shows the clinical explanation and model score difference', async () => {
   renderDrawer();
   expect(await screen.findByText('Ward cannot meet this acuity.')).toBeTruthy();
   expect(screen.getByText('Q-value difference: 0.250')).toBeTruthy();
+});
+
+
+it('requires manual review for unsupported age without offering DQN', async () => {
+  mockApi(async () => response(ruleBasedRecommendation()));
+  renderDrawer({ ...mockPatients[0]!, age_group: 'Unknown',
+    eligibility: { los: false, dqn: false, adult_telemetry: false, reason: 'unsupported_age_group' } });
+  expect(await screen.findByText(/Manual review required/)).toBeTruthy();
+  expect((screen.getByRole('button', { name: 'DQN Safe (RL)' }) as HTMLButtonElement).disabled).toBe(true);
 });

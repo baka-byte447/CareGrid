@@ -187,7 +187,15 @@ class RootResponse(BaseModel):
     message: str
 
 
+class Eligibility(BaseModel):
+    los: bool
+    dqn: bool
+    adult_telemetry: bool
+    reason: str | None
+
+
 class PatientItemResponse(BaseModel):
+    eligibility: Eligibility | None = None
     patient_id: str
     age_group: str
     acuity: int
@@ -212,6 +220,7 @@ class BedItemResponse(BaseModel):
 
 
 class BedListItemResponse(BedItemResponse):
+    eligibility: Eligibility | None = None
     patient_id: str | None
     predicted_los: float | None
 

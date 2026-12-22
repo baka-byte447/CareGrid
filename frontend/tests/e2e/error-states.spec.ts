@@ -2,7 +2,7 @@ import { test, expect, login } from './fixtures';
 
 test('queue recovers from a failed patients request on retry', async ({ page, password }) => {
   await login(page, password);
-  const patients = '**/api/patients';
+  const patients = '**/api/patients?include_eligibility=true';
   await page.route(patients, route => route.abort());
   await page.goto('/queue');
   const alert = page.getByRole('alert').filter({ hasText: 'Failed to load hospital data' });

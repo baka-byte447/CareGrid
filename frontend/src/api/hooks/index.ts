@@ -8,7 +8,7 @@
  * - Retry 1 for GET, 0 for mutations
  */
 
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { ZodError, ZodSchema } from 'zod'
 import { apiGet, apiPost, apiPatch, ApiRequestError } from '../client'
 import {
@@ -164,7 +164,7 @@ export function usePatients(refetchInterval?: number) {
   return useQuery<Patient[], Error>({
     queryKey: QUERY_KEYS.patients,
     queryFn: async () => {
-      const raw = await apiGet<unknown>('/patients')
+      const raw = await apiGet<unknown>('/patients?include_eligibility=true')
       const { patients } = validate(PatientsResponseSchema, raw)
       return patients
     },
@@ -254,7 +254,17 @@ export function useAudit() {
   })
 }
 
-export const useAuditLog = useAudit
+export function useAuditLog() {
+  return useInfiniteQuery({
+    queryKey: [...QUERY_KEYS.audit, 'events'],
+    initialPageParam: '',
+    queryFn: async ({ pageParam }) => {
+      const path = '/audit/events' + (pageParam ? '?cursor=' + encodeURIComponent(pageParam) : '')
+      return validate(AuditResponseSchema, await apiGet<unknown>(path))
+    },
+    getNextPageParam: page => page.next_cursor ?? undefined,
+  })
+}
 
 // ─── POST /allocation/recommend ───────────────────────────────────────────────
 
@@ -400,6 +410,7 @@ export function useDischargePatient() {
       return validate(DischargeResponseSchema, raw)
     },
     onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['icu-requests'] })
       void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.patients })
       void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.beds })
       void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.equipment })
@@ -427,6 +438,7 @@ export function useTransferPatient() {
       return validate(TransferResponseSchema, raw)
     },
     onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['icu-requests'] })
       void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.patients })
       void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.beds })
       void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.metrics })

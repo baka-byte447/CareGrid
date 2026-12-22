@@ -1,20 +1,5 @@
-"""
-Bridges the PostgreSQL rows to the simulator's in-memory types, so the API asks
-the SAME allocation code the simulator uses (simulator/hospital/policy.py)
-instead of keeping its own copy of the rules.
-
-Simulated-time model
---------------------
-All patient data in the database uses *simulated* timestamps (e.g. Oct–Dec 2026),
-not wall-clock time.  ``build_hospital_state`` therefore derives ``state.current_time``
-from the **latest patient arrival_time** found in the database — this is the furthest
-point along the simulated timeline and is used by:
-
-* G2 max-wait guardrails  (safety/layer.py ``_patient_wait_hours``)
-* RL observation v2       (rl/environment/observation.py ``wait_so_far`` feature)
-
-Wall-clock UTC is used only as a fallback when the database is empty.
-"""
+"""Dashboard snapshots use the demo timeline or an explicit operational UTC clock."""
+import os
 from datetime import datetime, timezone
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -27,14 +12,23 @@ from simulator.hospital.state import HospitalState
 from simulator.patients.patient import Patient as SimPatient
 
 
-def build_hospital_state(db: Session) -> HospitalState:
-    """Snapshot of current beds, equipment, waiting queue, admitted patients, and time.
+def utc_now():
+    return datetime.now(timezone.utc)
 
-    Simulated clock
-    ~~~~~~~~~~~~~~~
-    ``state.current_time`` is set to the **maximum patient arrival_time** in the
-    database so that all wait-time computations operate on the simulated timeline
-    rather than wall-clock UTC.  When the DB is empty, falls back to UTC now.
+
+def naive_utc(value):
+    return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
+
+
+def clock_mode() -> str:
+    mode = os.getenv("CAREGRID_CLOCK_MODE", "demo")
+    if mode not in ("demo", "operational"):
+        raise ValueError("CAREGRID_CLOCK_MODE must be demo or operational")
+    return mode
+
+
+def build_hospital_state(db: Session, *, clock=None) -> HospitalState:
+    """Snapshot of current beds, equipment, waiting queue, admitted patients, and time.
 
     Queue membership
     ~~~~~~~~~~~~~~~~
@@ -82,18 +76,9 @@ def build_hospital_state(db: Session) -> HospitalState:
     )
     state.admitted_patients = {patient_id: bed_id for bed_id, patient_id in active_assignments}
 
-    # --- Simulated clock: use max(arrival_time) so G2 / wait_so_far work correctly ---
-    latest_arrival: datetime | None = db.query(func.max(PatientRow.arrival_time)).scalar()
-    if latest_arrival is not None:
-        # arrival_time is stored without tzinfo; ensure it stays naive
-        state.current_time = (
-            latest_arrival.replace(tzinfo=None)
-            if latest_arrival.tzinfo is not None
-            else latest_arrival
-        )
-    else:
-        # Empty DB — fall back to wall-clock UTC (naive)
-        state.current_time = datetime.now(timezone.utc).replace(tzinfo=None)
+    mode = clock_mode()
+    latest = db.scalar(func.max(PatientRow.arrival_time)) if mode == "demo" else None
+    state.current_time = naive_utc(latest or (clock or utc_now)())
 
     return state
 
@@ -104,5 +89,5 @@ def to_simulator_patient(row: PatientRow) -> SimPatient:
         specialty=row.specialty, predicted_los=row.predicted_los,
         isolation_required=row.isolation_required,
         ventilator_required=row.ventilator_required,
-        arrival_time=row.arrival_time,
+        arrival_time=naive_utc(row.arrival_time),
     )

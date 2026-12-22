@@ -36,7 +36,7 @@ def main():
 
         try:
             with SessionLocal.begin() as db:
-                for role in ("admin", "doctor"):
+                for role in ("admin", "doctor", "nurse"):
                     db.add(User(username=f"test_{role}", email=f"{role}@example.com", role=role,
                                 hashed_password=hash_password(os.environ["E2E_PASSWORD"]), is_active=True))
                 db.add(Bed(bed_id="ICU01", bed_type="ICU", ward="ICU", status="AVAILABLE",

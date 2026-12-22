@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 from typing import Annotated, Literal, Union
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, Depends
+from fastapi import APIRouter, Body, Depends, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from fastapi.responses import JSONResponse
@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from backend.auth.dependencies import require_permission
+from backend.auth.dependencies import check_permission, require_permission
 from backend.db.database import get_db
 from backend.models import BedAssignment, Encounter, Equipment, FhirResource, Patient
 from backend.services.patient_lifecycle import (
@@ -29,6 +29,10 @@ class IntakeRoute(APIRoute):
         async def handle(request):
             try:
                 return await original(request)
+            except HTTPException as exc:
+                if exc.status_code not in (401, 403):
+                    raise
+                return outcome(exc.detail, exc.status_code, exc.headers)
             except RequestValidationError as exc:
                 return outcome("; ".join(error["msg"] for error in exc.errors()))
 
@@ -151,17 +155,46 @@ def patient_for(db, subject, aliases):
     return patient
 
 
-def ingest_patient(db, resource, local, mapped, ref, triage):
+def update_clinical(db, user, patient, field, value):
+    if getattr(patient, field) == value:
+        return
+    check_permission(user, "fhir:clinical-update")
+    active = db.scalar(select(Encounter).where(
+        Encounter.patient_id == patient.patient_id, Encounter.status != "DISCHARGED"
+    ).with_for_update().execution_options(populate_existing=True))
+    if active and active.status == "ADMITTED":
+        raise ValueError("Changing an admitted clinical profile requires manual review")
+    setattr(patient, field, value)
+    if active and field != "age_group":
+        setattr(active, field, value)
+        db.flush()
+
+
+def age_band(birth_date, today):
+    age = today.year - birth_date.year - ((today.month, today.day) < (birth_date.month, birth_date.day))
+    if age < 0:
+        raise ValueError("Patient birthDate is in the future")
+    return "0-17" if age < 18 else "18-35" if age <= 35 else "36-50" if age <= 50 else "51-65" if age <= 65 else "65+"
+
+
+def ingest_patient(db, resource, local, mapped, ref, triage, user):
     if not mapped and len(local) > 10:
         local = "P" + uuid4().hex[:9]
     patient = db.get(Patient, local, with_for_update=True)
-    if patient is None:
+    new = patient is None
+    if new:
         if ref not in triage:
             raise ValueError("New patients require a Condition severity coding using urn:caregrid:acuity")
         patient = Patient(patient_id=local, age_group="Unknown", acuity=triage[ref], specialty="General",
                           predicted_los=3, isolation_required=False, ventilator_required=False,
                           arrival_time=datetime.now(timezone.utc), current_status="DISCHARGED")
         db.add(patient)
+    def assign(field, value):
+        if new:
+            setattr(patient, field, value)
+        else:
+            update_clinical(db, user, patient, field, value)
+
     for extension in (resource.model_extra or {}).get("extension", []):
         name = extension.get("url")
         if name in ("urn:caregrid:isolation-required", "urn:caregrid:ventilator-required"):
@@ -169,29 +202,22 @@ def ingest_patient(db, resource, local, mapped, ref, triage):
             if type(value) is not bool:
                 raise ValueError("Resource requirement extension needs valueBoolean")
             if name == "urn:caregrid:isolation-required":
-                patient.isolation_required = value
+                assign("isolation_required", value)
             else:
-                patient.ventilator_required = value
+                assign("ventilator_required", value)
     if resource.birthDate:
-        today = date.today()
-        age = today.year - resource.birthDate.year - ((today.month, today.day) < (resource.birthDate.month, resource.birthDate.day))
-        if age < 0:
-            raise ValueError("Patient birthDate is in the future")
-        patient.age_group = "0-17" if age < 18 else "18-35" if age <= 35 else "36-50" if age <= 50 else "51-65" if age <= 65 else "65+"
+        assign("age_group", age_band(resource.birthDate, date.today()))
     return local
 
 
-def ingest_condition(db, resource, aliases):
+def ingest_condition(db, resource, aliases, actor):
     patient = patient_for(db, resource.subject, aliases)
     local = patient.patient_id
     for coding in resource.severity.coding if resource.severity else []:
         if coding.system == "urn:caregrid:acuity":
             if coding.code not in ("1", "2", "3", "4", "5"):
                 raise ValueError("CareGrid acuity must be 1 through 5")
-            patient.acuity = int(coding.code)
-            active = db.scalar(select(Encounter).where(Encounter.patient_id == local, Encounter.status != "DISCHARGED"))
-            if active:
-                active.acuity = patient.acuity
+            update_clinical(db, actor, patient, "acuity", int(coding.code))
     return local
 
 
@@ -199,6 +225,8 @@ def ingest_device(db, resource, local, mapped, aliases):
     if not mapped and len(local) > 10:
         local = "E" + uuid4().hex[:9]
     device = db.get(Equipment, local, with_for_update=True)
+    if device is not None and device.status == "IN_USE":
+        raise ValueError("Cannot modify assigned equipment")
     if device is None:
         device = Equipment(equipment_id=local, type="UNKNOWN", location="Unknown", status="MAINTENANCE")
         db.add(device)
@@ -215,8 +243,9 @@ def ingest_device(db, resource, local, mapped, aliases):
 def ingest_encounter(db, resource, local, mapped, aliases, actor):
     patient = patient_for(db, resource.subject, aliases)
     enc = db.get(Encounter, int(local), with_for_update=True) if mapped else create_encounter(
-        db, patient.patient_id, arrival_time=resource.period.start or datetime.now(timezone.utc))
-    if enc.patient_id != patient.patient_id:
+        db, patient.patient_id, actor_id=actor.id, source="fhir",
+        arrival_time=(resource.period.start or datetime.now(timezone.utc)).astimezone(timezone.utc))
+    if enc is None or enc.patient_id != patient.patient_id:
         raise ValueError("Encounter subject cannot change")
     local = str(enc.encounter_id)
     if not mapped:
@@ -227,18 +256,22 @@ def ingest_encounter(db, resource, local, mapped, aliases, actor):
             raise ValueError("An in-progress encounter requires one active bed location")
         bed = local_reference(beds[0], "Location", aliases)
         if enc.status == "WAITING":
-            approve_encounter(db, enc.encounter_id, bed, actor_id=actor)
+            check_permission(actor, "allocation:approve")
+            approve_encounter(db, enc.encounter_id, bed, algorithm="fhir", actor_id=actor.id, source="fhir")
         elif enc.status == "ADMITTED":
             current = db.scalar(select(BedAssignment.bed_id).where(
                 BedAssignment.encounter_id == enc.encounter_id, BedAssignment.released_at.is_(None)))
             if current != bed:
-                transfer_encounter(db, enc.encounter_id, bed, actor_id=actor)
+                check_permission(actor, "patients:transfer")
+                transfer_encounter(db, enc.encounter_id, bed, actor_id=actor.id, source="fhir")
         else:
             raise ValueError("Encounter is closed")
     elif resource.status == "finished" and enc.status == "WAITING":
-        close_waiting_encounter(db, enc.encounter_id, resource.period.end)
+        check_permission(actor, "patients:discharge")
+        close_waiting_encounter(db, enc.encounter_id, resource.period.end, actor_id=actor.id, source="fhir")
     elif resource.status == "finished" and enc.status != "DISCHARGED":
-        discharge_encounter(db, enc.encounter_id, actor_id=actor)
+        check_permission(actor, "patients:discharge")
+        discharge_encounter(db, enc.encounter_id, actor_id=actor.id, source="fhir")
     elif resource.status in ("planned", "arrived") and enc.status != "WAITING":
         raise ValueError("Encounter cannot return to waiting")
     return local
@@ -250,12 +283,17 @@ def ingest(db, resource, aliases, actor, triage):
     local = mapped.local_id if mapped else resource.id
     payload = resource.model_dump(mode="json", by_alias=True, exclude_unset=True)
     payload["id"] = resource.id
-    if mapped and mapped.resource == payload:
+    if isinstance(resource, DeviceResource):
+        check_permission(actor, "fhir:device")
+    if isinstance(resource, ConditionResource) and mapped:
+        if patient_for(db, resource.subject, aliases).patient_id != local:
+            raise ValueError("Condition subject cannot change")
+    if mapped and mapped.resource == payload and not isinstance(resource, EncounterResource):
         return "200 OK"
     if isinstance(resource, PatientResource):
-        local = ingest_patient(db, resource, local, mapped, ref, triage)
+        local = ingest_patient(db, resource, local, mapped, ref, triage, actor)
     elif isinstance(resource, ConditionResource):
-        local = ingest_condition(db, resource, aliases)
+        local = ingest_condition(db, resource, aliases, actor)
     elif isinstance(resource, DeviceResource):
         local = ingest_device(db, resource, local, mapped, aliases)
     else:
@@ -268,10 +306,10 @@ def ingest(db, resource, aliases, actor, triage):
     return "200 OK" if mapped else "201 Created"
 
 
-def outcome(detail):
+def outcome(detail, status=422, headers=None):
     return JSONResponse({"resourceType": "OperationOutcome", "issue": [
-        {"severity": "error", "code": "invalid", "diagnostics": detail}]},
-        status_code=422, media_type=FHIR_JSON)
+        {"severity": "error", "code": "invalid" if status == 422 else "forbidden", "diagnostics": detail}]},
+        status_code=status, headers=headers, media_type=FHIR_JSON)
 
 
 def process(payload, db, actor):
@@ -304,6 +342,18 @@ def process(payload, db, actor):
             resources[ref] = r
             if entry.fullUrl:
                 aliases[entry.fullUrl] = ref
+        # Resolve references before comparing replay payloads across bundles.
+        for alias, ref in aliases.items():
+            if alias in resources and alias != ref:
+                raise ValueError("Ambiguous transaction alias")
+        for r in resources.values():
+            if isinstance(r, (ConditionResource, EncounterResource)):
+                r.subject.reference = "Patient/" + local_reference(r.subject.reference, "Patient", aliases)
+            if isinstance(r, EncounterResource):
+                for location in r.location:
+                    local_reference(location.location.reference, "Location", aliases)
+                if r.period.start and r.period.start.tzinfo is None:
+                    r.period.start = r.period.start.replace(tzinfo=timezone.utc)
         priority = {"Patient": 0, "Condition": 1, "Device": 2, "Encounter": 3}
         triage = {}
         for r in resources.values():
@@ -323,6 +373,9 @@ def process(payload, db, actor):
                   if bundle else next(iter(resources.values())).model_dump(mode="json", by_alias=True, exclude_unset=True))
         db.commit()
         return JSONResponse(result, status_code=201, media_type=FHIR_JSON)
+    except HTTPException:
+        db.rollback()
+        raise
     except (ValidationError, FHIRValidationError, ValueError, LifecycleError, IntegrityError) as exc:
         db.rollback()
         if isinstance(exc, ValidationError):
@@ -337,10 +390,10 @@ def process(payload, db, actor):
 @router.post("/Encounter", status_code=201)
 def post_encounter(payload: Annotated[EncounterResource, Body(media_type=FHIR_JSON)],
                    db: Session = Depends(get_db), user=Depends(require_permission("patients:intake"))):
-    return process(payload, db, user.id)
+    return process(payload, db, user)
 
 
 @router.post("/Bundle", status_code=201)
 def post_bundle(payload: Annotated[Bundle, Body(media_type=FHIR_JSON)],
                 db: Session = Depends(get_db), user=Depends(require_permission("patients:intake"))):
-    return process(payload, db, user.id)
+    return process(payload, db, user)

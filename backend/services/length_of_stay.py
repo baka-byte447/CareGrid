@@ -2,6 +2,7 @@ import logging
 from math import isfinite
 
 from backend.models.encounter import Encounter
+from backend.services.eligibility import eligibility
 from ml.los import LOSModelError
 
 logger = logging.getLogger(__name__)
@@ -14,7 +15,7 @@ def admission_los_estimates(rows: list[tuple[Encounter, str]]) -> dict[int, floa
     for encounter, age_group in rows:
         if encounter.los_estimate_days is not None:
             estimates[encounter.encounter_id] = encounter.los_estimate_days
-        else:
+        elif eligibility(age_group, encounter.specialty)["los"]:
             missing[encounter.encounter_id] = {
                 "age_group": age_group,
                 "acuity": encounter.acuity,

@@ -41,6 +41,7 @@ function dqnRecommendation() {
     },
     q_values: [0.7, 0.4, 0.2, -0.1],
     los_estimate_days: 4.25,
+    los_model_status: 'trained',
     proposed_action: 1,
     final_action: 0,
     proposed_bed_type: 'STEP_DOWN',
@@ -554,4 +555,30 @@ it('requires manual review for unsupported age without offering DQN', async () =
     eligibility: { los: false, dqn: false, adult_telemetry: false, reason: 'unsupported_age_group' } });
   expect(await screen.findByText(/Manual review required/)).toBeTruthy();
   expect((screen.getByRole('button', { name: 'DQN Safe (RL)' }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+
+it.each([
+  ['dqn_safe', 'trained', false, false],
+  ['dqn_safe', 'fallback', true, false],
+  ['rule_based_fallback', 'trained', false, true],
+  ['rule_based_fallback', 'unavailable', false, true],
+  ['dqn_safe', null, false, false],
+] as const)('shows independent policy and LOS status for %s / %s', async (algorithm, los, assumed, fallback) => {
+  mockApi(async body => response(body.algorithm === 'rule_based' ? ruleBasedRecommendation()
+    : { ...dqnRecommendation(), algorithm, los_model_status: los }));
+  renderDrawer();
+  await screen.findByText('Compatible ICU bed available');
+  expect(screen.queryByLabelText('Model use')).toBeNull();
+  const selector = screen.getByLabelText('Recommendation algorithm');
+  fireEvent.change(selector, { target: { value: 'dqn_safe' } });
+  const status = await screen.findByLabelText('Model use');
+  expect(status.textContent?.includes('assumed 3 days')).toBe(assumed);
+  expect(status.textContent?.includes('Bed DQN unavailable')).toBe(fallback);
+  expect(status.textContent?.includes('fitted estimate')).toBe(los === 'trained');
+  expect(status.textContent?.includes('status unknown')).toBe(los == null);
+  expect(!!screen.queryByText(/Predicted LOS/)).toBe(los === 'trained');
+  fireEvent.change(selector, { target: { value: 'rule_based' } });
+  await screen.findByText('Compatible ICU bed available');
+  expect(screen.queryByLabelText('Model use')).toBeNull();
 });

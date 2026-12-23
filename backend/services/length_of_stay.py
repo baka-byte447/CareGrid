@@ -25,9 +25,14 @@ def admission_los_estimates(rows: list[tuple[Encounter, str]]) -> dict[int, floa
             }
     if missing:
         try:
-            from ml.los.predictor import get_los_predictor
+            from ml.los.predictor import FallbackLOSPredictor, get_los_predictor
 
-            predictions = get_los_predictor().predict_many(missing.values())
+            predictor = get_los_predictor()
+            if isinstance(predictor, FallbackLOSPredictor):
+                return estimates
+            predictions = list(predictor.predict_many(missing.values()))
+            if len(predictions) != len(missing):
+                return estimates
         except LOSModelError:
             return estimates
         except Exception:

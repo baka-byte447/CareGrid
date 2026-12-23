@@ -41,6 +41,8 @@ class SurgeAgent:
 
     def predict(self, obs: np.ndarray, deterministic: bool = True) -> int:
         q = self.q_values(obs)
+        if not np.isfinite(q).all():
+            raise ValueError("Invalid upper policy scores")
         return int(np.argmax(q))
 
     def save(self, path: str | Path) -> None:
@@ -50,9 +52,16 @@ class SurgeAgent:
 
     @classmethod
     def load(cls, path: str | Path) -> "SurgeAgent":
-        p = Path(path)
-        data = np.load(p)
-        return cls(weights=data["W"], bias=data["b"])
+        from rl.serving.execution import read_artifact
+
+        content, identity = read_artifact(path, "surge")
+        with np.load(content) as data:
+            agent = cls(weights=data["W"], bias=data["b"])
+        if (agent.W.shape != (6, 2) or agent.b.shape != (2,)
+                or not np.isfinite(agent.W).all() or not np.isfinite(agent.b).all()):
+            raise ValueError("Invalid surge weights")
+        agent.artifact = identity
+        return agent
 
     def train(
         self,

@@ -10,6 +10,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
+from rl.serving.execution import read_artifact
+
 import numpy as np
 
 
@@ -27,13 +29,20 @@ class NumpyQPolicy:
         npz_path = Path(npz_path)
         if not npz_path.exists():
             raise FileNotFoundError(f"Model weights not found: {npz_path}")
-        data = np.load(npz_path)
-        required = {"w0", "b0", "w1", "b1", "w2", "b2"}
-        missing = required - set(data.files)
-        if missing:
-            raise ValueError(f"Missing keys in {npz_path}: {missing}")
-        self._w = [data["w0"], data["w1"], data["w2"]]
-        self._b = [data["b0"], data["b1"], data["b2"]]
+        content, self.artifact = read_artifact(npz_path, "bed_dqn")
+        with np.load(content, allow_pickle=False) as data:
+            required = {"w0", "b0", "w1", "b1", "w2", "b2"}
+            missing = required - set(data.files)
+            if missing:
+                raise ValueError(f"Missing keys in bed policy: {missing}")
+            self._w = [data["w0"], data["w1"], data["w2"]]
+            self._b = [data["b0"], data["b1"], data["b2"]]
+        width = self._w[0].shape[0]
+        for weights, bias in zip(self._w, self._b):
+            if (weights.ndim != 2 or weights.shape[0] != width or bias.shape != (weights.shape[1],)
+                    or not np.isfinite(weights).all() or not np.isfinite(bias).all()):
+                raise ValueError("Invalid bed network parameters")
+            width = weights.shape[1]
         self.n_inputs: int = int(self._w[0].shape[0])
         self.n_actions: int = int(self._w[2].shape[1])
 
@@ -59,6 +68,8 @@ class NumpyQPolicy:
                    If None, all actions are valid.
         """
         q = self.q_values(obs)
+        if q.shape != (self.n_actions,) or not np.isfinite(q).all():
+            raise ValueError("Invalid bed policy scores")
         if valid_mask is not None:
             mask = np.asarray(valid_mask, dtype=bool)
             if not mask.any():

@@ -1,3 +1,4 @@
+import { InferenceStatus } from '@/components/domain/InferenceStatus';
 import React, { useState } from 'react';
 import { useSimulateSurge } from '@/api/hooks';
 import { PageHeader } from '@/components/layout/PageHeader';
@@ -78,6 +79,9 @@ export const SurgePlannerPage: React.FC = () => {
       </label>
       {result?.operations && (
         <Card><CardContent>
+          <InferenceStatus los={result.los_model_status} bed={result.policy_status?.bed}
+            agents={result.policy_status} fallbacks={result.bed_fallback_count}
+            assumedDays={result.assumed_los_days} />
           <p>Event-driven decisions: {result.operations.macro_interrupts}</p>
           <p>Staff fatigue at window end: {formatPct(result.operations.fatigue)}</p>
           <p>Cleaning overtime today: {result.operations.overtime_minutes.toFixed(1)} minutes</p>

@@ -264,6 +264,14 @@ describe('Zod API Response Schemas', () => {
       },
     };
     const parsed = SurgeResponseSchema.parse(valid);
+    expect(parsed.los_model_status).toBeUndefined();
+    const current = SurgeResponseSchema.parse({ ...valid, los_model_status: 'fallback',
+      policy_status: { bed: 'mixed', surge: 'trained', resource: 'trained', los: 'fallback' },
+      assumed_los_days: 3, bed_fallback_count: 2 });
+    expect(current.policy_status?.bed).toBe('mixed');
+    expect(current.los_model_status).toBe('fallback');
+    expect(current.assumed_los_days).toBe(3);
+    expect(current.bed_fallback_count).toBe(2);
     expect(parsed.status).toBe('COMPLETED');
     expect(parsed.metrics.pct_admitted_within_60min).toBe(0.88);
   });

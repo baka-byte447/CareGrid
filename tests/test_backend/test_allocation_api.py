@@ -328,7 +328,8 @@ def test_approve_dqn_safe_recommendation_revalidates_safety(client, db_session, 
     ).one()
     recommendation = db_session.get(AllocationRecommendation, result["recommendation_id"])
     assert result["los_estimate_days"] == recommendation.los_estimate_days == 1.3
-    assert result["los_model_status"] == "trained"
+    assert result["los_model_status"] == "injected"
+    assert "los" not in recommendation.execution["models"]
     assert encounter.los_estimate_days is None
     original_metadata = {
         "algorithm": recommendation.algorithm,

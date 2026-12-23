@@ -7,6 +7,7 @@ Framework-free: relies solely on NumPy and standard library.
 from __future__ import annotations
 
 import logging
+from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from math import isfinite
@@ -18,7 +19,9 @@ import numpy as np
 from ml.los import DEFAULT_LOS_DAYS, LOSModelError
 from rl.environment.observation import build_observation
 from rl.serving.numpy_policy import NumpyQPolicy
+from rl.serving.execution import Execution, record
 from safety.layer import SafetyConfig, SafetyLayer
+from safety.rules import check_hard_constraints
 from simulator.hospital.allocation_rules import (
     allocation_for_bed_type,
     decide_bed,
@@ -61,9 +64,12 @@ class ServingResult:
     status: str = "RECOMMENDED"
     reasons: List[str] = field(default_factory=list)
     los_model_status: str | None = None
+    execution: Execution | None = field(default=None, repr=False)
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        public = asdict(self)
+        public.pop("execution")
+        return public
 
 
 class AllocationService:
@@ -82,29 +88,38 @@ class AllocationService:
         if self.model_path.exists():
             try:
                 self.policy = NumpyQPolicy(self.model_path)
-            except Exception as e:
-                self.fallback_reason = f"Failed to load model from {self.model_path}: {e}"
+                if (self.policy.n_inputs, self.policy.n_actions) != (17, 4):
+                    raise ValueError("Incompatible bed policy")
+            except Exception:
+                self.policy = None
+                self.fallback_reason = "Bed policy incompatible. Rule-based fallback used."
         else:
-            self.fallback_reason = f"Model file not found at {self.model_path}"
+            self.fallback_reason = "Bed policy unavailable. Rule-based fallback used."
 
         self.safety_layer = SafetyLayer(safety_config or SafetyConfig())
         self.los_predictor = los_predictor
 
-    def _get_los_estimate(self, patient: Patient) -> float | None:
-        try:
-            from ml.los.predictor import get_los_predictor
+    def for_request(self) -> AllocationService:
+        """Share loaded weights while keeping review counters and audit records local."""
+        service = copy(self)
+        service.safety_layer = SafetyLayer(deepcopy(self.safety_layer.config))
+        return service
 
+    def _get_los_estimate(self, patient: Patient):
+        from ml.los.predictor import FallbackLOSPredictor, get_los_predictor
+
+        try:
             predictor = self.los_predictor if self.los_predictor is not None else get_los_predictor()
+            if isinstance(predictor, FallbackLOSPredictor):
+                return None, None
             estimate = float(predictor.predict(patient))
-            if isfinite(estimate) and estimate > 0:
-                return round(estimate, 2)
-            logger.warning("Allocation LOS estimate unavailable: model returned an invalid estimate")
+            if isfinite(estimate) and round(estimate, 2) > 0:
+                return round(estimate, 2), predictor
         except LOSModelError:
-            # The shared loader logs initialization failures once per process.
-            return None
+            pass
         except Exception:
-            logger.warning("Allocation LOS estimate unavailable: prediction failed")
-        return None
+            logger.warning("Allocation LOS prediction unavailable")
+        return None, None
 
     def recommend(
         self,
@@ -113,17 +128,27 @@ class AllocationService:
         now: Optional[datetime] = None,
         patients_by_id: Optional[Dict[str, Patient]] = None,
     ) -> ServingResult:
-        los_days = self._get_los_estimate(patient)
+        los_days, predictor = self._get_los_estimate(patient)
         effective_now = now or state.current_time
 
-        # If policy cannot be loaded, fallback to safe rule-based decision
-        if self.policy is None:
+        los_status = ("trained" if getattr(predictor, "artifact", None) else
+                      "injected" if predictor is not None else None)
+        inputs = dict(acuity=patient.acuity, isolation=patient.isolation_required,
+                      ventilator=patient.ventilator_required,
+                      wait_hours=max(0, (state.current_time - patient.arrival_time).total_seconds() / 3600)
+                      if state.current_time and patient.arrival_time else 0)
+        valid_mask = np.array([allocation_for_bed_type(patient, state, tier)[0] is not None
+                               for tier in BED_ACTIONS] + [True])
+        inputs["mask"] = valid_mask.tolist()
+        inputs["violations"] = [check_hard_constraints(patient, state, i) for i in range(4)]
+
+        def rules(reason):
             decision = decide_bed(patient, state)
             bed_id = decision.bed_id if decision else None
             bed_type = state.beds[bed_id].bed_type if bed_id and bed_id in state.beds else None
             action = BED_ACTIONS.index(bed_type) if bed_type in BED_ACTIONS else WAIT_ACTION
             status = "RECOMMENDED" if bed_id else "NO_SUITABLE_BED"
-            reasons = [self.fallback_reason or "Policy unavailable; rule-based fallback used"]
+            reasons = [reason]
             return ServingResult(
                 patient_id=patient.patient_id,
                 proposed_action=action,
@@ -139,17 +164,16 @@ class AllocationService:
                 ),
                 q_values=None,
                 los_estimate_days=los_days,
-                los_model_status="trained" if los_days is not None else "unavailable",
+                los_model_status=los_status or "unavailable",
+                execution=record("dqn_safe", "rule_based_fallback", {"los": predictor},
+                                 inputs=inputs, los=los_status or "unavailable", reason=reason,
+                                 proposed=action, final=action, reviewed=False),
                 status=status,
                 reasons=reasons,
             )
 
-        # 1. Compute valid action mask
-        valid_mask = np.zeros(4, dtype=bool)
-        valid_mask[WAIT_ACTION] = True
-        for idx, tier in enumerate(BED_ACTIONS):
-            alloc, _ = allocation_for_bed_type(patient, state, tier)
-            valid_mask[idx] = alloc is not None
+        if self.policy is None:
+            return rules(self.fallback_reason or "Bed policy unavailable. Rule-based fallback used.")
 
         # 2. Build observation vector
         obs = build_observation(
@@ -162,8 +186,15 @@ class AllocationService:
         )
 
         # 3. Model forward pass & masked action selection
-        q_vals = self.policy.q_values(obs)
-        proposed_action = self.policy.best_action(obs, valid_mask=valid_mask)
+        try:
+            q_vals = np.asarray(self.policy.q_values(obs))
+            if q_vals.shape != (4,) or not np.isfinite(q_vals).all():
+                raise ValueError("Invalid scores")
+            proposed_action = int(self.policy.best_action(obs, valid_mask=valid_mask))
+            if not 0 <= proposed_action <= WAIT_ACTION:
+                raise ValueError("Invalid action")
+        except Exception:
+            return rules("Bed scoring failed. Rule-based fallback used.")
         proposed_bed_type = (
             BED_ACTIONS[proposed_action] if proposed_action < len(BED_ACTIONS) else "WAIT"
         )
@@ -214,7 +245,14 @@ class AllocationService:
             safety=safety_block,
             q_values=[round(float(v), 4) for v in q_vals],
             los_estimate_days=los_days,
-            los_model_status="trained" if los_days is not None else "fallback",
+            los_model_status=los_status or "fallback",
+            execution=record("dqn_safe", "dqn_safe", {"bed": self.policy, "los": predictor},
+                             inputs=inputs, observation_version=2, features=obs.tolist(),
+                             bed="trained" if getattr(self.policy, "artifact", None) else "injected",
+                             los=los_status or "fallback", assumed_days=None if los_status else DEFAULT_LOS_DAYS,
+                             safety=asdict(self.safety_layer.config), reviewed=True,
+                             proposed=proposed_action, final=final_action, disposition=safety_decision.status,
+                             reasons=reasons, guardrail=safety_decision.guardrail_triggered),
             status=status,
             reasons=reasons,
         )

@@ -43,15 +43,19 @@ flowchart TD
 
 **Live bed recommendations.** The serving model is X6 Masked DQN. A shared 17-feature observation builder keeps training and inference aligned. The API runs the exported network with NumPy. An independent safety review can override a proposal, including an avoidable WAIT for a critical patient. The drawer explains the alternative using the model scores and resource checks. If the bed policy fails to load, the service labels its rule-based fallback. [Serving implementation](rl/serving/service.py) · [Safety layer](safety/layer.py)
 
-**Adaptive surge simulation.** The bed agent chooses a tier for each pending patient. The surge agent selects NORMAL or SURGE mode, which can reserve ICU capacity. The resource manager can expedite cleaning, mobilize a maintenance ventilator, float staff or hold. The upper agents normally act every ten bed decisions and can wake earlier during critical events. The planner uses feasibility masks and engine checks. The held-out safe MARL benchmark additionally applies the independent safety review to bed proposals. [Coordinator](rl/marl/multi_agent_env.py) · [Benchmark implementation](rl/marl/evaluate_marl.py)
+**Adaptive surge simulation.** The bed agent chooses a tier for each pending patient. The surge agent selects NORMAL or SURGE mode, which can reserve ICU capacity. The resource manager can expedite cleaning, mobilize a maintenance ventilator, float staff or hold. The upper agents normally act every ten bed decisions and can wake earlier during critical events. The adaptive planner and safe MARL evaluator both refresh the 17 inputs after the intervention, mask proposals and independently review each bed decision before execution. Training retains its original behavior. [Coordinator](rl/marl/multi_agent_env.py) · [Benchmark implementation](rl/marl/evaluate_marl.py)
 
 **Clinical and operational workflows.** Encounter and assignment history covers intake, transfers, discharge, bed cleaning and equipment release. The dashboard includes the staff roster, equipment inventory, reports and role-based administration. FHIR R4 intake accepts supported Encounter resources and transaction Bundles. Adult inpatient telemetry computes NEWS2, accepts an optional classic SOFA assessment and records an ICU transfer request when its escalation criteria are met. [Lifecycle service](backend/services/patient_lifecycle.py) · [FHIR profile](backend/api/fhir.py) · [Telemetry](backend/api/telemetry.py)
 
+See [Model serving and simulation](docs/model_execution.md) for decision status, model fingerprints, replay limits and API examples. Staff floating changes a simulated skill label and fatigue. It cannot reopen beds or demonstrate a validated staffing benefit.
+
 ## Evaluation results
+
+The following results describe the historical evaluation. The updated safe execution paths need a separate comparative evaluation after G13.
 
 **The largest measured gain came during equipment shortage.** Across 50 paired synthetic streams, the three-agent policy reduced mean acuity-weighted waiting from **674.42 to 252.39 minutes** versus the bed DQN with safety. In this simulator the resource manager can return a ventilator to service, expanding the set of feasible admissions. Under normal demand the two learned policies were effectively tied, and the lowest-feasible-tier heuristic achieved the shortest wait.
 
-![Paired change in acuity-weighted wait across seven scenarios. Equipment shortage shows a 422-minute reduction and combined crisis a 182-minute reduction. Normal demand and staff shortage are close to zero.](docs/results/marl_wait_difference.png)
+![Paired change in acuity-weighted wait across seven scenarios. Equipment shortage shows a 422-minute reduction and combined crisis a 182-minute reduction. Normal demand and the staff shortage bed-closure proxy are close to zero.](docs/results/marl_wait_difference.png)
 
 Mean acuity-weighted wait in minutes, including elapsed waits for patients still queued at the evaluation horizon. Lower is better. Each policy faced the same 50 streams within each scenario.
 
@@ -62,7 +66,7 @@ Mean acuity-weighted wait in minutes, including elapsed waits for patients still
 | Severe surge | 14,532.16 | 14,473.73 | 14,468.45 | **14,455.83** |
 | ICU shortage | 2,225.31 | **1,591.13** | 1,675.51 | 1,671.39 |
 | Equipment shortage | 771.73 | 553.99 | 674.42 | **252.39** |
-| Staff shortage | 568.51 | **298.12** | 359.60 | 359.53 |
+| Staff shortage (simulated bed closures) | 568.51 | **298.12** | 359.60 | 359.53 |
 | Combined crisis | 7,184.47 | **6,687.42** | 6,950.41 | 6,768.73 |
 
 The equipment-shortage reduction was **422.03 minutes**, with a paired 95% bootstrap interval of **303.85–551.48 minutes**. The benchmark recorded zero allocation-audit violations for the displayed policies. These results measure operations in the synthetic hospital. [Full benchmark and intervals](docs/results/marl_evaluation.md) · [Chart and table data](experiments/results/curated/marl_evaluation.json) · [Audit checks](simulator/metrics/audit.py)

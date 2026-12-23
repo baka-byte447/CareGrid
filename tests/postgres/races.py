@@ -57,15 +57,22 @@ def hospital():
             try:
                 run("pg_ctl", "-l", root / "server.log", "-o", f"-h 127.0.0.1 -p {port}", "-w", "start")
             except subprocess.CalledProcessError:
-                if (root / "server.log").exists():
-                    print((root / "server.log").read_text(errors="replace")[-1200:])
-                raise
+                pytest.fail("Disposable PostgreSQL startup failed")
             with engine.connect() as conn:
                 if Path(conn.scalar(text("SHOW data_directory"))).resolve() != cluster.resolve():
                     pytest.fail("Unexpected PostgreSQL cluster")
             from alembic import command
             from alembic.config import Config
-            command.upgrade(Config("alembic.ini"), "head")
+            config = Config("alembic.ini")
+            command.upgrade(config, "c592a16d304e")
+            with engine.begin() as conn:
+                conn.execute(text("INSERT INTO users (username, email, role, hashed_password, is_active, created_at) "
+                                  "VALUES ('history', 'history@example.org', 'admin', 'unused', true, now())"))
+                conn.execute(text("INSERT INTO surge_simulation_runs (requested_by, created_at, parameters, operations) "
+                                  "SELECT id, now(), '{}', '{}' FROM users WHERE username='history'"))
+            command.upgrade(config, "head")
+            with engine.connect() as conn:
+                assert conn.scalar(text("SELECT count(*) FROM surge_simulation_runs WHERE execution IS NULL")) == 1
             from backend.api.main import app
             from backend.auth.security import create_access_token
             from backend.models import User
@@ -192,3 +199,31 @@ def test_race(hospital, case, repeat):
             assert sorted(e.action for e in events) == (["ADMITTED", "APPROVED"] if approved else ["REJECTED"])
             assert all(e.recommendation_id == decided.recommendation_id and e.actor_id == decided.decided_by
                        and e.encounter_id == decided.encounter_id for e in events)
+
+
+def test_simultaneous_execution_records(hospital):
+    from fastapi.testclient import TestClient
+    from backend.models import AllocationRecommendation
+
+    app, headers, sessions, actor_ids = hospital
+    gate = Barrier(2, timeout=10)
+    with TestClient(app) as client:
+        for i in range(2):
+            assert client.post("/patients/intake", headers=headers[i], json=dict(
+                patient_id=f"PAIR{i}", acuity=i + 2, specialty="General", age_group="36-50")).is_success
+
+        def score(i):
+            gate.wait()
+            response = client.post("/allocation/recommend", headers=headers[i],
+                                   json=dict(patient_id=f"PAIR{i}", algorithm="dqn_safe"))
+            assert response.status_code == 200
+            return response.json()["recommendation_id"]
+
+        with ThreadPoolExecutor(2) as pool:
+            ids = list(pool.map(score, range(2), timeout=30))
+    with sessions() as db:
+        for i, key in enumerate(ids):
+            row = db.get(AllocationRecommendation, key)
+            assert row.requested_by == actor_ids[i]
+            assert row.execution["evidence"]["inputs"]["acuity"] == i + 2
+            assert row.execution["models"]["bed"]["sha256"]

@@ -1,5 +1,6 @@
 
 import json
+import re
 import logging
 import warnings
 from dataclasses import dataclass
@@ -50,7 +51,9 @@ class LOSPredictor:
             # Load only trusted artifacts. Joblib uses pickle.
             with warnings.catch_warnings():
                 warnings.simplefilter("error", InconsistentVersionWarning)
-                pipeline = joblib.load(path)
+                from rl.serving.execution import read_artifact
+                content, identity = read_artifact(path, "los_rf")
+                pipeline = joblib.load(content)
             check_is_fitted(pipeline)
             if list(pipeline.feature_names_in_) != FEATURES:
                 raise ValueError("trained model does not match the LOS feature schema")
@@ -59,6 +62,7 @@ class LOSPredictor:
                    for name, value in metadata.get("hyperparameters", {}).items()):
                 raise ValueError("trained model does not match the metadata hyperparameters")
             predictor = cls(pipeline, metadata)
+            predictor.artifact = identity
             predictor.predict({
                 "age_group": "36-50",
                 "specialty": "General",
@@ -98,12 +102,13 @@ class LOSModelStatus:
 def _load_serving_model(path: Path) -> tuple[LOSPredictor | None, LOSModelStatus]:
     try:
         predictor = LOSPredictor.load(path)
-    except FileNotFoundError as exc:
+    except FileNotFoundError:
         reason = "artifact_missing"
-        logger.warning("LOS fallback active: %s", exc)
+        logger.warning("LOS fallback active: %s", reason)
     except LOSModelError as exc:
         reason = "artifact_invalid_or_incompatible"
-        logger.warning("LOS fallback active: %s", exc)
+        version = re.search(r"metadata requires scikit-learn [0-9.]{1,20}", str(exc.__cause__))
+        logger.warning("LOS fallback active: %s", version.group() if version else reason)
     else:
         return predictor, LOSModelStatus("trained", model_name=predictor.model_name)
     return None, LOSModelStatus("fallback", reason=reason)

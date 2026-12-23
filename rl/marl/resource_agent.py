@@ -6,7 +6,7 @@ critical-care staffing levels, and triggers targeted operational interventions:
   0: HOLD (no intervention cost)
   1: EXPEDITE_CLEANING (reduce ICU/Step-Down cleaning time 25m -> 10m)
   2: MOBILIZE_VENTILATOR (pull a ventilator out of MAINTENANCE)
-  3: FLOAT_STAFF (reassign lowest-workload General/Step-down RN to Critical-care)
+  3: FLOAT_STAFF (reassign lowest-workload General/Step-down staff member to Critical-care)
 """
 from __future__ import annotations
 
@@ -74,6 +74,8 @@ class ResourceManagerAgent:
         deterministic: bool = True,
     ) -> int:
         q = self.q_values(obs)
+        if not np.isfinite(q).all():
+            raise ValueError("Invalid upper policy scores")
         if valid_mask is not None:
             mask = np.asarray(valid_mask, dtype=bool)
             if mask.any():
@@ -110,5 +112,13 @@ class ResourceManagerAgent:
 
     @classmethod
     def load(cls, path: str | Path) -> "ResourceManagerAgent":
-        data = np.load(Path(path))
-        return cls(weights=data["W"], bias=data["b"])
+        from rl.serving.execution import read_artifact
+
+        content, identity = read_artifact(path, "resource")
+        with np.load(content) as data:
+            agent = cls(weights=data["W"], bias=data["b"])
+        if (agent.W.shape != (8, 4) or agent.b.shape != (4,)
+                or not np.isfinite(agent.W).all() or not np.isfinite(agent.b).all()):
+            raise ValueError("Invalid resource weights")
+        agent.artifact = identity
+        return agent

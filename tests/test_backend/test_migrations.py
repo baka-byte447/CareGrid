@@ -552,8 +552,10 @@ def test_clinical_history_previous_head_roundtrip(temp_alembic_db):
             db.add_all([Encounter(**common, status="DISCHARGED", encounter_id=1),
                         Encounter(**common, status="WAITING", encounter_id=2)])
             db.flush()
-            db.add(AllocationRecommendation(patient_id="REPEAT", encounter_id=2, algorithm="rule_based",
-                                            status="NO_SUITABLE_BED", reason="Waiting"))
+            # Insert through the historical schema, without current ORM-only columns.
+            old = sa.Table("allocation_recommendations", sa.MetaData(), autoload_with=db.connection())
+            db.execute(old.insert().values(patient_id="REPEAT", encounter_id=2, algorithm="rule_based",
+                                           created_at=now, status="NO_SUITABLE_BED", reason="Waiting"))
             db.add(TelemetryRecord(encounter_id=1, observations={}, score=9, risk="HIGH",
                                    transfer_requested=True))
             db.execute(text("INSERT INTO audit_logs (action, algorithm, timestamp) "
@@ -566,7 +568,9 @@ def test_clinical_history_previous_head_roundtrip(temp_alembic_db):
                 assert all(getattr(event, key) is None for key in (
                     "patient_id", "bed_id", "encounter_id", "actor_id", "recommendation_id", "source", "reason"))
                 assert db.query(Encounter).count() == 2
-                assert db.query(AllocationRecommendation).one().encounter_id == 2
+                saved = db.query(AllocationRecommendation).one()
+                assert saved.encounter_id == 2
+                assert saved.execution is saved.model_version is None
                 assert db.query(TelemetryRecord).one().transfer_requested
                 assert db.query(TransferRequestRecord).count() == 0
                 assert not db.execute(text("PRAGMA foreign_key_check")).all()

@@ -24,6 +24,7 @@ class TelemetryRecord(Base):
 
 class SurgeSimulationRun(Base):
     __tablename__ = "surge_simulation_runs"
+    execution: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     requested_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))

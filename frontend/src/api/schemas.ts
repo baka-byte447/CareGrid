@@ -147,6 +147,7 @@ export const RecommendResponseSchema = z.object({
   safety: SafetyBlockSchema.optional(),
   q_values: z.array(z.number()).nullable().optional(),
   los_estimate_days: z.number().nullable().optional(),
+  los_model_status: z.string().nullish(),
   proposed_action: z.number().int().nullable().optional(),
   final_action: z.number().int().nullable().optional(),
   proposed_bed_type: z.string().nullable().optional(),
@@ -231,6 +232,12 @@ const SurgeMetricsSchema = z.object({
 })
 
 export const SurgeResponseSchema = z.object({
+  los_model_status: z.string().nullish(),
+  policy_status: z.object({
+    bed: z.string(), resource: z.string(), surge: z.string(), los: z.string(),
+  }).nullish(),
+  bed_fallback_count: z.number().int().nonnegative().nullish(),
+  assumed_los_days: z.number().nullish(),
   status: z.literal('COMPLETED'),
   operations: z.object({ macro_interrupts: z.number(), fatigue: z.number(), overtime_minutes: z.number(), transfer_requests: z.number() }).optional(),
   arrival_rate_multiplier: z.number(),

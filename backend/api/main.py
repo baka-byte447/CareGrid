@@ -1,3 +1,4 @@
+import json
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -53,6 +54,8 @@ from backend.models import (
 )
 from backend.services.hospital_state import build_hospital_state, clock_mode, naive_utc, to_simulator_patient
 from backend.services.eligibility import eligibility
+from backend.services.surge import AgentUnavailable
+from rl.serving.execution import record, version_id
 from backend.services.length_of_stay import admission_los_estimates
 from backend.services.patient_lifecycle import (
     LifecycleConflict,
@@ -78,13 +81,13 @@ def get_allocation_service() -> AllocationService:
     if _allocation_service is None:
         model_path = os.getenv("ALLOCATION_MODEL_PATH")
         _allocation_service = AllocationService(model_path=model_path)
-    return _allocation_service
+    return _allocation_service.for_request()
 
 from dataclasses import asdict
 from rl.serving.explainability import explain, ACTIONS
 from pathlib import Path
 
-from simulator.hospital.allocation_rules import candidate_bed_types
+from simulator.hospital.allocation_rules import allocation_for_bed_type, candidate_bed_types
 from simulator.hospital.loader import load_hospital_state, load_patients
 from simulator.hospital.policy import DEFAULT_ALGORITHM, recommend
 from simulator.hospital.engine import SimulationEngine
@@ -138,6 +141,7 @@ def _persist_recommendation(
     patient: Patient,
     response: dict,
     current_user: User,
+    execution=None,
 ) -> dict:
     """Save the displayed result before returning it to the caller.
 
@@ -156,6 +160,10 @@ def _persist_recommendation(
         )
         encounter_id = waiting_encounters[0][0] if len(waiting_encounters) == 1 else None
         safety = response.get("safety") or {}
+        algorithm = response["algorithm"]
+        if execution is None:
+            execution = record(algorithm, algorithm, {}, reviewed=False if algorithm == "rule_based" else None)
+        execution["evidence"].update(clock=clock_mode(), status=response["status"])
         row = AllocationRecommendation(
             patient_id=patient.patient_id,
             encounter_id=encounter_id,
@@ -173,19 +181,23 @@ def _persist_recommendation(
             explanation=response.get("explanation"),
             q_values=response.get("q_values"),
             los_estimate_days=response.get("los_estimate_days"),
-            # ServingResult currently exposes no model version, so this remains NULL.
-            model_version=None,
+            model_version=version_id(execution),
+            execution=execution,
             reason=response["reason"],
             requested_by=current_user.id,
         )
         db.add(row)
         db.flush()
         response["recommendation_id"] = row.recommendation_id
+        schema = DQNAllocationRecommendResponse if "safety" in response else AllocationRecommendResponse
+        schema.model_validate(response)
         db.commit()
         return response
     except Exception:
         db.rollback()
-        raise
+        raise HTTPException(500, "Recommendation could not be saved") from None
+
+
 def _raise_lifecycle_http_error(exc: LifecycleError) -> None:
     if isinstance(exc, LifecycleNotFound):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -896,7 +908,8 @@ def recommend_allocation(
             "final_bed_type": res.final_bed_type,
         }
         return _persist_recommendation(
-            db, patient=patient, response=response, current_user=current_user
+            db, patient=patient, response=response, current_user=current_user,
+            execution=getattr(res, "execution", None),
         )
 
     # Legacy requests without an explicit algorithm retain their original response shape.
@@ -907,6 +920,13 @@ def recommend_allocation(
 
     action = ACTIONS.index(sim_state.beds[result.decision.bed_id].bed_type) if result.decision else 3
     explanation = asdict(explain(sim_patient, sim_state, action, action, None, None))
+    rule_execution = record(
+        DEFAULT_ALGORITHM, DEFAULT_ALGORITHM, {}, reviewed=False, proposed=action, final=action,
+        inputs=dict(acuity=sim_patient.acuity, isolation=sim_patient.isolation_required,
+                    ventilator=sim_patient.ventilator_required,
+                    mask=[allocation_for_bed_type(sim_patient, sim_state, tier)[0] is not None
+                          for tier in BED_ACTIONS] + [True]),
+    )
     if result.decision is None:
         response = {
             "patient_id": patient.patient_id,
@@ -917,7 +937,7 @@ def recommend_allocation(
             "status": "NO_SUITABLE_BED",
         }
         return _persist_recommendation(
-            db, patient=patient, response=response, current_user=current_user
+            db, patient=patient, response=response, current_user=current_user, execution=rule_execution
         )
 
     response = {
@@ -929,7 +949,7 @@ def recommend_allocation(
         "status": "RECOMMENDED",
     }
     return _persist_recommendation(
-        db, patient=patient, response=response, current_user=current_user
+        db, patient=patient, response=response, current_user=current_user, execution=rule_execution
     )
 
 
@@ -1117,7 +1137,9 @@ def approve_allocation(
                 if encounter is None:
                     encounter = create_encounter(db, patient.patient_id, actor_id=current_user.id, source="legacy")
 
+            manual = record("operator_override", "operator_override", {}, clock=clock_mode(), reviewed=False)
             recommendation = AllocationRecommendation(
+                execution=manual, model_version=version_id(manual),
                 patient_id=patient.patient_id,
                 encounter_id=encounter.encounter_id,
                 algorithm="operator_override",
@@ -1371,8 +1393,13 @@ def simulate_surge(
         data_dir = Path(__file__).resolve().parents[2] / "data" / "synthetic"
 
         # Load fresh in-memory state and patient objects.
-        state = load_hospital_state(data_dir)
-        patients = load_patients(data_dir)
+        fingerprints = {}
+        if request.adaptive:
+            state = load_hospital_state(data_dir, fingerprints=fingerprints)
+            patients = load_patients(data_dir, fingerprints=fingerprints)
+        else:
+            state = load_hospital_state(data_dir)
+            patients = load_patients(data_dir)
 
         if not patients:
             raise HTTPException(
@@ -1396,7 +1423,10 @@ def simulate_surge(
         operations = None
         if request.adaptive:
             from backend.services.surge import run_adaptive
-            engine, interrupts = run_adaptive(state, patients, request.duration_hours, collector)
+            execution = {}
+            engine, interrupts = run_adaptive(state, patients, request.duration_hours, collector,
+                                              diagnostics=execution)
+            evidence = execution["evidence"]
             operations = {
                 "macro_interrupts": interrupts,
                 "fatigue": engine.state.nurse_fatigue_index,
@@ -1440,15 +1470,21 @@ def simulate_surge(
         if operations is not None:
             from backend.models import SurgeSimulationRun
             operations.update(fatigue=state.nurse_fatigue_index, overtime_minutes=state.turnaround_overtime_minutes)
+            evidence.update(csv_sha256=fingerprints, start_empty=True, multiplier=multiplier,
+                            start=window_start.isoformat(), end=window_end.isoformat(),
+                            patients_arrived=patients_arrived, metrics=metrics,
+                            limitations=["synthetic", "staff_closure_proxy", "window_limited"])
+            json.dumps([execution, operations], allow_nan=False)
             run = SurgeSimulationRun(requested_by=current_user.id, parameters=request.model_dump(),
-                                     operations=operations)
-            db.add(run)
-            db.commit()
-        return {
+                                     operations=operations, execution=execution)
+        response = {
             "status": "COMPLETED",
             **({
                 "operations": operations,
-                "los_model_status": get_los_model_status().status,
+                "los_model_status": evidence["status"]["los"],
+                "policy_status": evidence["status"],
+                "bed_fallback_count": evidence["counts"].get("bed_fallback", 0),
+                "assumed_los_days": evidence["assumed_days"],
             } if operations is not None else {}),
             "arrival_rate_multiplier": multiplier,
             "duration_hours": request.duration_hours,
@@ -1457,14 +1493,21 @@ def simulate_surge(
             "simulation_end": window_end.isoformat(),
             "metrics": metrics,
         }
+        if operations is not None:
+            # A malformed outcome must not leave a completed simulation in history.
+            SurgeSimulationResponse.model_validate(response)
+            db.add(run)
+            db.commit()
+        return response
 
     except HTTPException:
         raise
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Surge simulation failed: {exc}",
-        ) from exc
+    except AgentUnavailable as exc:
+        db.rollback()
+        raise HTTPException(503, detail=str(exc)) from None
+    except Exception:
+        db.rollback()
+        raise HTTPException(500, detail="Surge simulation failed") from None
 
 
 @app.get("/metrics", response_model=MetricsResponse)

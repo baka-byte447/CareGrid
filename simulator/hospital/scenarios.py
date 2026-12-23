@@ -18,7 +18,7 @@ SCENARIO_MULTIPLIERS = {
 SHORTAGE_SCENARIOS = {
     "icu_shortage": "50% ICU beds taken out of service",
     "equipment_shortage": "50% ventilators in maintenance",
-    "staff_shortage": "20% ward and step-down beds out of service",
+    "staff_shortage": "Simulated bed-closure proxy (20% of combined ward and step-down capacity)",
     "combined_crisis": "moderate surge arrivals + 50% ICU cut + 50% ventilator cut",
 }
 

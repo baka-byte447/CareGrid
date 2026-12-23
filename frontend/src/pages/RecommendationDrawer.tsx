@@ -1,3 +1,4 @@
+import { InferenceStatus } from '@/components/domain/InferenceStatus';
 import React, { useState, useEffect, useRef } from 'react';
 import { Patient, Bed, RecommendResponse, RecommendationAlgorithm } from '@/api/schemas';
 import { useRecommendAllocation, useApproveAllocation, useRejectAllocation, useBeds } from '@/api/hooks';
@@ -457,6 +458,10 @@ export const RecommendationDrawer: React.FC<RecommendationDrawerProps> = ({
 
         {recommendation && !isRecommending && (
           <div className="space-y-4">
+            {recommendation.algorithm !== 'rule_based' && (
+              <InferenceStatus los={recommendation.los_model_status} bed={recommendation.algorithm}
+                assumedDays={recommendation.algorithm === 'dqn_safe' && recommendation.los_model_status === 'fallback' ? 3 : null} />
+            )}
             {recommendation.explanation && (
               <section className="rounded-xl border p-4 space-y-2">
                 <h3 className="font-semibold">Clinical Rationale &amp; Counterfactual</h3>
@@ -553,9 +558,9 @@ export const RecommendationDrawer: React.FC<RecommendationDrawerProps> = ({
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2 font-semibold text-text-primary">
                     <Info className="w-4 h-4 text-indigo-500" />
-                    <span>DQN Safe decision details</span>
+                    <span>{recommendation.algorithm === 'rule_based_fallback' ? 'Rule-based fallback details' : 'DQN Safe decision details'}</span>
                   </div>
-                  {recommendation.los_estimate_days != null && (
+                  {recommendation.los_model_status === 'trained' && recommendation.los_estimate_days != null && (
                     <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300">
                       Predicted LOS {recommendation.los_estimate_days.toFixed(1)} days
                     </span>
@@ -587,7 +592,9 @@ export const RecommendationDrawer: React.FC<RecommendationDrawerProps> = ({
                   <div>
                     <span className="block text-text-muted">Safety review</span>
                     <span className="font-semibold text-text-primary">
-                      {!recommendation.safety
+                      {recommendation.algorithm === 'rule_based_fallback'
+                        ? 'Rule-based compatibility checks'
+                        : !recommendation.safety
                         ? 'Safety information unavailable'
                         : recommendation.safety.overridden
                           ? 'Safety intervention applied'
@@ -597,7 +604,7 @@ export const RecommendationDrawer: React.FC<RecommendationDrawerProps> = ({
                   <div>
                     <span className="block text-text-muted">Action reviewed</span>
                     <span className="font-semibold text-text-primary">
-                      {recommendation.safety
+                      {recommendation.safety && recommendation.algorithm !== 'rule_based_fallback'
                         ? actionLabel(recommendation.safety.original_action, null)
                         : 'Not provided'}
                     </span>

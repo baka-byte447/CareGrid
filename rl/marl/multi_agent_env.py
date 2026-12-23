@@ -4,12 +4,15 @@ Hierarchical Multi-Agent Environment for CareGrid (3-Agent Coordination).
 Coordinates:
   1. Surge Agent (Macro): acts every K decisions, toggling NORMAL vs SURGE mode.
   2. Resource Manager Agent (Meso): acts every K decisions, managing bed
-     turnover cleaning speed, ventilator mobilization, and nurse floating.
+     turnover cleaning speed, ventilator mobilization, and staff floating.
   3. Bed Agent (Micro): acts on every patient, executing bed allocations with
      constraints conditioned on the current macro mode and live supply.
 """
 from __future__ import annotations
 
+from collections import Counter
+from hashlib import sha256
+import json
 from typing import Any, Dict, Optional, Tuple, Union
 import numpy as np
 import gymnasium as gym
@@ -28,6 +31,7 @@ from rl.marl.resource_agent import (
     RESOURCE_MOBILIZE_VENT,
 )
 from rl.serving.numpy_policy import NumpyQPolicy
+from safety.layer import SafetyLayer
 from simulator.hospital.state import HospitalState
 
 MODE_NORMAL = 0
@@ -46,6 +50,10 @@ class CareGridMAEnv(gym.Env):
         macro_interval: int = 10,
         icu_reserve_ratio: float = 0.20,
         resource_intervention_cost: float = 0.05,
+        *,
+        safe=False,
+        strict=False,
+        trace=None,
     ) -> None:
         super().__init__()
         self.env = base_env or CareGridHospitalEnv(observation_version=2)
@@ -55,6 +63,13 @@ class CareGridMAEnv(gym.Env):
         self.icu_reserve_ratio = float(icu_reserve_ratio)
         self.resource_intervention_cost = float(resource_intervention_cost)
 
+        # Opt in for serving and evaluation only. Training keeps its original policy.
+        self.reviewer = SafetyLayer() if safe else None
+        self.strict = strict
+        self.trace = trace
+        self.counts = Counter()
+        self.sequence = sha256()
+
         # Bed policy (NumpyQPolicy or fallback)
         self.bed_policy = bed_policy
         if self.bed_policy is None:
@@ -62,6 +77,8 @@ class CareGridMAEnv(gym.Env):
             if DEFAULT_MODEL_PATH.exists():
                 try:
                     self.bed_policy = NumpyQPolicy(DEFAULT_MODEL_PATH)
+                    if safe and getattr(self.bed_policy, "n_actions", 4) != 4:
+                        self.bed_policy = None
                 except Exception:
                     self.bed_policy = None
 
@@ -200,6 +217,10 @@ class CareGridMAEnv(gym.Env):
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
         super().reset(seed=seed)
         obs, info = self.env.reset(seed=seed, options={"deterioration": True, **(options or {})})
+        if self.reviewer:
+            self.reviewer.reset_stats()
+        self.counts.clear()
+        self.sequence = sha256()
         self.current_mode = MODE_NORMAL
         self.episode_decisions = 0
         self.mode_history = []
@@ -225,14 +246,60 @@ class CareGridMAEnv(gym.Env):
 
         if self.bed_policy is not None:
             try:
-                return self.bed_policy.best_action(micro_obs, valid_mask=valid_mask)
+                proposal = int(self.bed_policy.best_action(micro_obs, valid_mask=valid_mask))
+                if self.reviewer and not 0 <= proposal <= WAIT_ACTION:
+                    raise ValueError("Invalid bed action")
+                return proposal
             except Exception:
-                pass
+                if self.strict:
+                    raise RuntimeError("Bed policy scoring failed") from None
+
+        if self.strict:
+            raise RuntimeError("Bed policy unavailable")
+        if self.reviewer:
+            self.counts["bed_fallback"] += 1
 
         for tier_idx in (2, 1, 0):
             if valid_mask[tier_idx]:
                 return tier_idx
         return WAIT_ACTION
+
+    def apply_intervention(self, action):
+        applied, cost = self._apply_resource_action(action)
+        if self.reviewer:
+            name = RESOURCE_ACTION_NAMES[action]
+            self.counts["selected_" + name] += 1
+            self.counts["applied_" + name] += int(applied)
+        return applied, cost
+
+    def micro_step(self):
+        """Score a fresh observation and mask after the intervention, without advancing time."""
+        patient = self.env.current_patient
+        before = self.counts["bed_fallback"]
+        proposed = self._select_bed_action(self.env._observation())
+        final = proposed
+        reasons = []
+        if self.reviewer and patient is not None:
+            decision = self.reviewer.review(patient, self.env.state, proposed, env=self.env)
+            # The reviewer records patient IDs for audit. Simulation retains aggregates only.
+            self.reviewer.audit_records.clear()
+            final = decision.final_action
+            reasons = list(decision.reason_codes)
+            if decision.guardrail_triggered:
+                reasons.append(decision.guardrail_triggered)
+            self.counts["reviewed"] += 1
+            self.counts["overrides"] += int(decision.was_overridden)
+            self.counts["review_fallback"] += int(decision.fallback_used)
+            self.counts[f"proposal_{proposed}"] += 1
+            self.counts[f"final_{final}"] += 1
+            self.counts.update(reasons)
+            self.sequence.update(json.dumps([proposed, final, reasons]).encode())
+        result = self.env.step(final)
+        if self.trace is not None and patient is not None and len(self.trace) < 256:
+            self.trace.append(dict(proposed=proposed, final=final, reasons=reasons,
+                                   fallback=self.counts["bed_fallback"] != before,
+                                   admitted=result[-1].get("admitted", False)))
+        return result
 
     def _check_macro_interrupt(self, state, current_patient) -> bool:
         if current_patient is None:
@@ -249,6 +316,8 @@ class CareGridMAEnv(gym.Env):
         self,
         action: Union[int, Tuple[int, int], Dict[str, int]],
     ) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
+        if self.reviewer is not None and self.env._done:
+            raise RuntimeError("Episode is finished. Call reset() before step().")
         if isinstance(action, dict):
             surge_action = int(action.get("surge", MODE_NORMAL))
             resource_action = int(action.get("resource", RESOURCE_HOLD))
@@ -263,7 +332,7 @@ class CareGridMAEnv(gym.Env):
         self.mode_history.append(self.current_mode)
         self.resource_history.append(resource_action)
 
-        intervened, res_cost = self._apply_resource_action(resource_action)
+        intervened, res_cost = self.apply_intervention(resource_action)
 
         total_micro_reward = 0.0
         decisions_executed = 0
@@ -282,9 +351,7 @@ class CareGridMAEnv(gym.Env):
             if decisions_executed and self._check_macro_interrupt(self.env.state, self.env.current_patient):
                 interrupted = True
                 break
-            micro_obs = self.env._observation()
-            bed_action = self._select_bed_action(micro_obs)
-            next_obs, r, term, trunc, info = self.env.step(bed_action)
+            next_obs, r, term, trunc, info = self.micro_step()
 
             total_micro_reward += r
             decisions_executed += 1

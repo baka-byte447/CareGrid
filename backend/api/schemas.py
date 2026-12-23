@@ -332,6 +332,9 @@ class SimulatedOperations(BaseModel):
 
 
 class SurgeSimulationResponse(BaseModel):
+    policy_status: dict[str, str] | None = None
+    bed_fallback_count: int | None = None
+    assumed_los_days: float | None = None
     operations: SimulatedOperations | None = None
     los_model_status: str | None = None
     status: str

@@ -56,7 +56,7 @@ def evaluate_pair(task):
         if shortage:
             apply_shortage(state, shortage, seed=seed)
         usage = ResourceUsage()
-        engine, interrupts = run_adaptive(state, patients, 720, usage, models=models, seed=seed, predictor=predictor())
+        engine, interrupts = run_adaptive(state, patients, 720, usage, models=models, seed=seed, predictor=predictor(), strict=True)
         metrics = wait_group_metrics(engine.patients.values(), end)
         pair[label] = {
             "weighted_wait_min": metrics["acuity_weighted_avg_wait_min"],

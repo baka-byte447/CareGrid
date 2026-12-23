@@ -94,3 +94,20 @@ test('rejection requires a reason and preserves queue and inventory', async ({ p
   await page.goto('/audit');
   await expect(page.getByRole('row').filter({ hasText: 'REJECTED' })).toContainText('TEST01');
 });
+
+
+test('model status follows the executed recommendation and simulation', async ({ page, password }) => {
+  await login(page, password);
+  await recommend(page);
+  await expect(page.getByLabel('Model use')).toHaveCount(0);
+  await page.getByRole('button', { name: 'DQN Safe (RL)' }).click();
+  await expect(page.getByLabel('Model use')).toContainText('fitted estimate');
+  await page.goto('/surge');
+  await page.getByRole('checkbox', { name: /Simulate adaptive/ }).check();
+  await page.getByRole('button', { name: 'Execute Simulation Run' }).click();
+  await expect(page.getByLabel('Model use')).toContainText('Surge agent trained');
+  await expect(page.getByLabel('Model use')).toContainText('Bed policy used DQN');
+  await page.getByRole('button', { name: 'Clear Results' }).click();
+  await expect(page.getByLabel('Model use')).toHaveCount(0);
+  await checkHospital(page, false);
+});

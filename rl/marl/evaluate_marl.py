@@ -24,8 +24,8 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-from ml.los.predictor import LOSPredictor
-from rl.environment.hospital_env import CareGridHospitalEnv, WAIT_ACTION
+from ml.los.predictor import FallbackLOSPredictor, LOSPredictor
+from rl.environment.hospital_env import CareGridHospitalEnv
 from rl.evaluation.compare import paired_bootstrap
 from rl.evaluation.evaluate import evaluate_policy, wait_group_metrics
 from rl.evaluation.policies import (
@@ -74,8 +74,12 @@ def evaluate_marl_episode(
     isolation_overflow: bool = True,
     macro_interval: int = 10,
     icu_reserve_ratio: float = 0.20,
+    trace=None,
+    diagnostics=None,
 ) -> Dict[str, Any]:
     """Run one full episode of the 3-agent MARL + SafetyLayer on `patients`."""
+    if isinstance(los_predictor, FallbackLOSPredictor) or bed_policy is None:
+        raise ValueError("Safe evaluation requires scoring policies")
     arrivals = [p.arrival_time for p in patients]
     start, last = min(arrivals), max(arrivals)
     horizon_days = (last - start).total_seconds() / 86400 + drain_days
@@ -87,7 +91,7 @@ def evaluate_marl_episode(
         observation_version=2,
         isolation_overflow=isolation_overflow,
     )
-    obs, _ = env.reset(
+    env.reset(
         seed=0,
         options={
             "patients": list(patients),
@@ -97,40 +101,29 @@ def evaluate_marl_episode(
         },
     )
 
-    safety = SafetyLayer(SafetyConfig(fallback="h3", guardrails=True))
+    if len(env._los_estimates) != len(patients) or any(
+        not np.isfinite(days) or days <= 0 for days in env._los_estimates.values()
+    ):
+        raise ValueError("Invalid LOS predictions for evaluation")
     total_reward = 0.0
     decisions = 0
     invalid = 0
     current_mode = 0
     surge_steps = 0
 
-    coordinator = CareGridMAEnv(base_env=env, bed_policy=bed_policy, macro_interval=macro_interval)
+    coordinator = CareGridMAEnv(base_env=env, bed_policy=bed_policy, macro_interval=macro_interval,
+                                icu_reserve_ratio=icu_reserve_ratio, safe=True, strict=True, trace=trace)
     next_macro = 0
-    while True:
+    while not env._done:
         if decisions >= next_macro or coordinator._check_macro_interrupt(env.state, env.current_patient):
             current_mode = surge_agent.predict(coordinator._get_surge_obs())
             coordinator.current_mode = current_mode
             surge_steps += int(current_mode == MODE_SURGE)
             action = resource_agent.predict(coordinator.get_resource_obs(), valid_mask=coordinator.valid_resource_actions())
-            coordinator._apply_resource_action(action)
+            coordinator.apply_intervention(action)
             next_macro = decisions + macro_interval
 
-        # Micro Bed Agent decision
-        patient = env.current_patient
-        valid_mask = env.valid_actions()
-        if current_mode == MODE_SURGE and patient is not None and patient.acuity < 5 and env.state is not None:
-            icu_beds = env.state.beds_by_type("ICU")
-            free_icu = sum(b.status == "AVAILABLE" for b in icu_beds)
-            if free_icu <= max(1, int(len(icu_beds) * icu_reserve_ratio)):
-                valid_mask[0] = False
-
-        proposed = bed_policy.best_action(obs, valid_mask=valid_mask)
-        if patient is not None and env.state is not None:
-            action = safety.review(patient, env.state, proposed, env=env).final_action
-        else:
-            action = proposed
-
-        obs, reward, terminated, truncated, info = env.step(action)
+        _, reward, terminated, truncated, info = coordinator.micro_step()
         total_reward += reward
         decisions += 1
         invalid += info.get("invalid_reason") is not None
@@ -141,6 +134,8 @@ def evaluate_marl_episode(
     metrics = compute_metrics(env.engine, collector, as_of=as_of)
     metrics.update(wait_group_metrics(env.engine.patients.values(), as_of))
     interventions = dict(env.engine.resource_interventions) if env.engine else {}
+    if diagnostics is not None:
+        diagnostics.update(coordinator.counts)
     env.close()
     return {
         "policy": "marl_3agent_safe",
